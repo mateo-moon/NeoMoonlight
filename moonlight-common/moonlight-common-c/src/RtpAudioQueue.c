@@ -1,9 +1,7 @@
 #include "Limelight-internal.h"
 
-#if defined(LC_DEBUG) && !defined(LC_FUZZING)
-// This enables FEC validation mode with a synthetic drop
-// and recovered packet checks vs the original input. It
-// is on by default for debug builds.
+#if defined(LC_DEBUG) && defined(LC_ENABLE_FEC_VALIDATION) && !defined(LC_FUZZING)
+// Match video. Only inject synthetic losses during explicit recovery tests.
 //
 // NB: Unlike the video FEC feature of the same name, this
 // is much more restrictive in terms of when the validation

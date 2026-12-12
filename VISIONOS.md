@@ -6,13 +6,13 @@ This branch starts from [Neo Moonlight v12.2](https://github.com/NeoVectorX/NeoM
 
 1. Open `Moonlight.xcodeproj` in Xcode. Select the **Moonlight XrOS** scheme and a physical Apple Vision Pro running visionOS 26 or later.
 2. Select your development team under **Signing & Capabilities** for the Moonlight XrOS target. Use an identifier registered to your team if needed. Keep that identifier stable between builds. The project includes Group Activities and low-latency streaming entitlements. Provisioning depends on your team and device.
-3. Build and run. If Xcode reports that the Metal compiler is missing, install the Metal Toolchain in Xcode settings.
+3. For sustained streaming, choose **Product → Scheme → Edit Scheme → Run → Info** and set **Build Configuration** to **Release**. Build and run. If Xcode reports that the Metal compiler is missing, install the Metal Toolchain in Xcode settings.
 
 The device build uses the arm64 [SDL2](https://github.com/RikuKunMS2/moonlight-ios-vision/blob/fb349830ac980ab73dbd653b5b9c813c3b249198/libs/SDL2/lib/visionOS/libSDL2.a) and [Opus](https://github.com/RikuKunMS2/moonlight-ios-vision/blob/fb349830ac980ab73dbd653b5b9c813c3b249198/libs/opus/lib/visionOS/libopus.a) archives from Moonlight XrOS. The UIKit decoder uses the project's Swift AV1 parser on visionOS. The original iOS and tvOS targets retain their FFmpeg paths. The simulator libraries have not been updated.
 
 ## Check the changes on a Mac
 
-Run these commands from the repository root with Xcode selected. The tests use synthetic color samples and simulated host responses. The build targets a generic device and skips signing.
+Run these commands from the repository root with Xcode selected. The tests cover color samples, simulated host responses, and video packet delivery with and without packet loss. The build targets a generic device and skips signing.
 
 ```sh
 Tests/run.sh
@@ -20,6 +20,8 @@ xcodebuild -project Moonlight.xcodeproj -scheme 'Moonlight XrOS' \
   -configuration Release -destination 'generic/platform=visionOS' \
   -onlyUsePackageVersionsFromResolvedFile CODE_SIGNING_ALLOWED=NO build
 ```
+
+Both Debug and Release recover missing video packets using forward error correction (FEC). To test the recovery algorithm with simulated losses, define `LC_ENABLE_FEC_VALIDATION` in the `moonlight-common` Debug target. This test makes complete video blocks wait for extra parity packets and can saturate the receive thread at high bitrates.
 
 ## Check the changes on the headset
 

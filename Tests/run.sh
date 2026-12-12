@@ -14,3 +14,13 @@ xcrun clang -fobjc-arc -framework Foundation -I"$work" -ILimelight/Network \
     -include Foundation/Foundation.h '-DLog(...)=' \
     Limelight/Network/HttpResponse.m Tests/HostStateTests.m -o "$work/hosts"
 "$work/hosts"
+
+run_video_fec_tests() {
+    common=moonlight-common/moonlight-common-c
+    xcrun clang -std=gnu99 "$@" -I"$common/src" -I"$common/enet/include" \
+        -I"$common/reedsolomon" "$common/src/RtpVideoQueue.c" "$common/reedsolomon/rs.c" \
+        Tests/VideoFecTests.c -o "$work/fec"
+    "$work/fec"
+}
+run_video_fec_tests -O0 -DLC_DEBUG
+run_video_fec_tests -Os -DNDEBUG

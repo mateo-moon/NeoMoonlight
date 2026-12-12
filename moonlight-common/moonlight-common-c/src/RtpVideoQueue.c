@@ -1,10 +1,9 @@
 #include "Limelight-internal.h"
 #include "rs.h"
 
-#if defined(LC_DEBUG) && !defined(LC_FUZZING)
-// This enables FEC validation mode with a synthetic drop
-// and recovered packet checks vs the original input. It
-// is on by default for debug builds.
+#if defined(LC_DEBUG) && defined(LC_ENABLE_FEC_VALIDATION) && !defined(LC_FUZZING)
+// Opt in only for recovery tests. A synthetic drop makes even complete
+// blocks wait for parity and run Reed-Solomon reconstruction.
 #define FEC_VALIDATION_MODE
 #define FEC_VERBOSE
 #endif
