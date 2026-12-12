@@ -88,7 +88,7 @@
             ServerInfoResponse* serverInfoResponse = [[ServerInfoResponse alloc] init];
             [self executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResponse withUrlRequest:[self newHttpServerInfoRequest:false]]];
             TemporaryHost* dummyHost = [[TemporaryHost alloc] init];
-            if (![serverInfoResponse isStatusOk]) {
+            if ([serverInfoResponse connectionIssueForHost:dummyHost]) {
                 return NO;
             }
             [serverInfoResponse populateHost:dummyHost];
@@ -232,6 +232,22 @@
     
     NSString* urlString = [NSString stringWithFormat:@"%@/applist?uniqueid=%@", _baseHTTPSURL, _uniqueId];
     return [self createRequestFromString:urlString timeout:NORMAL_TIMEOUT_SEC];
+}
+
+// A public serverinfo reply has no authenticated pairing status. Never
+// substitute one for a failed HTTPS check of a previously paired computer.
+- (ServerInfoResponse *)queryServerInfo:(BOOL)fastFail {
+    ServerInfoResponse *response = [[ServerInfoResponse alloc] init];
+    [self executeRequestSynchronously:[HttpRequest requestForResponse:response
+                                                       withUrlRequest:[self newServerInfoRequest:fastFail]]];
+    if (_host && [response isStatusOk]) {
+        NSString *issue = [response connectionIssueForHost:_host];
+        if (issue) {
+            response.statusCode = NSURLErrorBadServerResponse;
+            response.statusMessage = issue;
+        }
+    }
+    return response;
 }
 
 - (NSURLRequest *)newServerInfoRequest:(bool)fastFail {

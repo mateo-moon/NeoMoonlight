@@ -166,6 +166,8 @@ class MainViewModel: NSObject, ObservableObject, DiscoveryCallback, PairCallback
             UserDefaults.standard.set(2, forKey: "curved.defaultControlMode")
         }
         appManager = AppAssetManager(callback: self)
+        // Share the saved objects with discovery, including their pinned certificates.
+        loadSavedHosts()
         discoveryManager = DiscoveryManager(hosts: hosts, andCallback: self, uniqueId: uniqueId, cert: clientCert)
 
         // Observe first-frame and teardown events to drive lifecycle state
@@ -311,56 +313,27 @@ class MainViewModel: NSObject, ObservableObject, DiscoveryCallback, PairCallback
     }
     
     var hostsWithPairState: [TemporaryHost] {
-        let filteredHosts = hosts.filter { host in
-            let isPaired = host.pairState == .paired
-            let isUnpaired = host.pairState == .unpaired
-            return isPaired || isUnpaired
-        }
-        return filteredHosts
+        hosts.filter { !$0.uuid.isEmpty && $0.pairState != .unknown }
     }
-    
+
     // MARK: - Host Management Logic
-    
+
     func upsertDiscoveredHosts(_ discoveredHosts: [TemporaryHost]) {
-        for discoveredHost in discoveredHosts {
-            if let existingHost = hosts.first(where: { $0.uuid == discoveredHost.uuid }) {
-                existingHost.state = discoveredHost.state
-                existingHost.name = discoveredHost.name
-                existingHost.address = discoveredHost.address
-                existingHost.localAddress = discoveredHost.localAddress
-                existingHost.externalAddress = discoveredHost.externalAddress
-                existingHost.ipv6Address = discoveredHost.ipv6Address
-
-                if !existingHost.updatePending {
-                    Task {
-                        await updateHost(host: existingHost)
-                    }
-                }
-            } else {
-                print("Discovered a new host, adding to list: \(discoveredHost.name)")
-                hosts.append(discoveredHost)
-                Task {
-                    await updateHost(host: discoveredHost, force: true)
-                }
-            }
+        for host in discoveredHosts where !host.uuid.isEmpty {
+            // Discovery sends the entire queue. Existing entries are already
+            // being polled and must retain their certificate and verified state.
+            guard !hosts.contains(where: { $0.uuid == host.uuid }) else { continue }
+            hosts.append(host)
+            Task { await updateHost(host: host, force: true) }
         }
     }
 
-    func removeHost(_ hostToRemove: TemporaryHost) {
-        print("removeHost - START - Attempting to remove host: \(hostToRemove.name), UUID: \(hostToRemove.uuid), Current hosts count: \(hosts.count)")
-        if hosts.contains(hostToRemove) {
-            print("removeHost - Host found. Removing...")
-            discoveryManager?.removeHost(fromDiscovery: hostToRemove)
-            dataManager.remove(hostToRemove)
-            hosts.removeAll(where: { $0 == hostToRemove })
-            print("removeHost - Host removed. Current hosts count: \(hosts.count)")
-            print("removeHost - END - Host removed successfully")
-        } else {
-            print("removeHost - Warning: Attempted to remove host \(hostToRemove.name) (UUID: \(hostToRemove.uuid)) but it was NOT found in the hosts list.")
-            print("removeHost - END - Host not found, not removed")
-        }
+    func removeHost(_ host: TemporaryHost) {
+        guard let index = hosts.firstIndex(where: { $0 === host }) else { return }
+        discoveryManager?.removeHost(fromDiscovery: host)
+        dataManager.remove(host)
+        hosts.remove(at: index)
     }
-
 
     func wakeHost(_ host: TemporaryHost) {
         WakeOnLanManager.wake(host)
@@ -391,29 +364,53 @@ class MainViewModel: NSObject, ObservableObject, DiscoveryCallback, PairCallback
         }
     }
 
+    /// Resolve a co-op candidate before publishing it, just as for Add PC and mDNS.
+    func resolveCoopHost(_ candidate: TemporaryHost) async -> TemporaryHost? {
+        guard let manager = HttpManager(host: candidate),
+              let reply = await Task.detached(operation: {
+                  manager.queryServerInfo(fastFail: false)
+              }).value, reply.connectionIssue(for: candidate) == nil else { return nil }
+        reply.populateHost(candidate)
+        candidate.state = .online
+        guard let host = discoveryManager?.registerResolvedHost(candidate) else { return nil }
+        if !hosts.contains(where: { $0.uuid == host.uuid }) {
+            hosts.append(host)
+        }
+        return host
+    }
+
     func tryPairHost(_ host: TemporaryHost) {
-        discoveryManager?.stopDiscoveryBlocking()
-        let httpManager = HttpManager(host: host)
-        let pairManager = PairManager(manager: httpManager, clientCert: clientCert, callback: self)
-        opQueue.addOperation(pairManager!)
+        guard currentlyPairingHost == nil, !host.uuid.isEmpty,
+              hosts.contains(where: { $0 === host }),
+              let httpManager = HttpManager(host: host),
+              let operation = PairManager(manager: httpManager, clientCert: clientCert, callback: self)
+        else { return }
+        discoveryManager?.stopDiscovery()
         currentlyPairingHost = host
-        print("trying to pair")
+        opQueue.addOperation(operation)
     }
 
     nonisolated func startPairing(_ PIN: String!) {
         Task { @MainActor in
-            pairingInProgress = true
+            guard currentlyPairingHost != nil else { return }
             currentPin = PIN
+            pairingInProgress = true
         }
-        print("startPairing - Pairing started with PIN: \(PIN ?? "N/A")")
     }
 
     nonisolated func pairSuccessful(_ serverCert: Data!) {
         Task { @MainActor in
             if let pairingHost = currentlyPairingHost {
                 print("pairSuccessful - Pairing successful for host: \(pairingHost.name)")
-                pairingHost.serverCert = serverCert
-                await updateHost(host: pairingHost, force: true)
+                if let serverCert, !serverCert.isEmpty, hosts.contains(where: { $0 === pairingHost }) {
+                    // PairManager already verified this certificate. A failed
+                    // or interrupted follow-up request must not lose the pin.
+                    pairingHost.serverCert = serverCert
+                    pairingHost.pairState = .paired
+                    pairingHost.connectionIssue = nil
+                    dataManager.update(pairingHost)
+                    await updateHost(host: pairingHost, force: true)
+                }
             } else {
                 print("pairSuccessful - Warning: currentlyPairingHost is nil.")
             }
@@ -423,7 +420,8 @@ class MainViewModel: NSObject, ObservableObject, DiscoveryCallback, PairCallback
 
     nonisolated func pairFailed(_ message: String!) {
         Task { @MainActor in
-            print("pairFailed - Pairing failed for host: \(currentlyPairingHost?.name ?? "Unknown"). Reason: \(message ?? "Unknown error")")
+            currentlyPairingHost?.connectionIssue = message ?? "Pairing failed. Refresh the PC and try again."
+            currentlyPairingHost?.state = .offline
             endPairing()
         }
     }
@@ -464,57 +462,30 @@ class MainViewModel: NSObject, ObservableObject, DiscoveryCallback, PairCallback
     // MARK: - Host & App Data Sync
 
     func updateHost(host: TemporaryHost, force: Bool = false) async {
-        guard force || host.state != .offline else {
-            print("updateHost: Host \(host.name) is marked offline and force is false. Skipping request.")
-            await MainActor.run {
-                if host.updatePending { host.updatePending = false }
-            }
-            return
-        }
+        guard !host.updatePending, force || host.state != .offline,
+              !host.uuid.isEmpty, hosts.contains(where: { $0 === host }),
+              let manager = HttpManager(host: host) else { return }
 
-        print("updateHost: Proceeding with server info request for \(host.name). State: \(host.state), Force: \(force)")
-
-        let httpManager = HttpManager(host: host)
-        
-        await MainActor.run {
-            discoveryManager?.pauseDiscovery(for: host)
-            host.updatePending = true
-        }
-
-        let serverInfoResponse = ServerInfoResponse()
-        let request = HttpRequest(for: serverInfoResponse, with: httpManager?.newServerInfoRequest(false), fallbackError: 401, fallbackRequest: httpManager?.newHttpServerInfoRequest())
-
-        print("Executing server info request for host: \(host.name) at \(host.activeAddress ?? host.address ?? "N/A")")
-        
-        await Task.detached {
-            httpManager?.executeRequestSynchronously(request)
-        }.value
-
-        await MainActor.run {
+        let certificate = host.serverCert
+        discoveryManager?.pauseDiscovery(for: host)
+        host.updatePending = true
+        defer {
             host.updatePending = false
-
-            guard hosts.contains(where: { $0.uuid == host.uuid }) else {
-                print("updateHost: Host \(host.name) (UUID: \(host.uuid)) no longer in list after request. Discarding result.")
-                discoveryManager?.resumeDiscovery(for: host)
-                return
-            }
-
-            if serverInfoResponse.isStatusOk() {
-                print("Successfully updated host: \(host.name). Populating host data.")
-                if host.state != .online {
-                    print("updateHost: Host \(host.name) was previously \(host.state), setting to Online after successful update.")
-                    host.state = .online
-                }
-                serverInfoResponse.populateHost(host)
-                dataManager.update(host)
-            } else {
-                print("Failed to update host: \(host.name) during server info request. Error: \(serverInfoResponse.statusMessage ?? "unknown error"). Setting state to offline.")
-                if host.state != .offline {
-                    host.state = .offline
-                }
-            }
             discoveryManager?.resumeDiscovery(for: host)
         }
+
+        let reply = await Task.detached { manager.queryServerInfo(fastFail: false) }.value
+        // Pairing, removal or a later addition may have superseded the request.
+        guard let reply, hosts.contains(where: { $0 === host }),
+              host.serverCert == certificate else { return }
+        if let issue = reply.connectionIssue(for: host) {
+            host.connectionIssue = issue
+            host.state = .offline
+            return
+        }
+        reply.populateHost(host)
+        host.state = .online
+        dataManager.update(host)
     }
 
     func refreshAppsFor(host: TemporaryHost) {
@@ -570,8 +541,8 @@ class MainViewModel: NSObject, ObservableObject, DiscoveryCallback, PairCallback
 
     // MARK: - Host Discovery
 
-    func loadSavedHosts() {
-        if let savedHosts = dataManager.getHosts() as? [TemporaryHost] {
+    private func loadSavedHosts() {
+        if let savedHosts = dataManager.getHosts() {
             print("Loaded saved hosts: \(savedHosts.count)")
             self.hosts = savedHosts
         } else {

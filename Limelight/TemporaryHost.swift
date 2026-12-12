@@ -18,6 +18,7 @@ import OrderedCollections
 public class TemporaryHost: NSObject {
     @MainActor @objc public var state: HostState = .unknown
     @MainActor @objc public var pairState: PairState = .unknown
+    @objc public var connectionIssue: String?
     @objc public var activeAddress: String?
     @MainActor @objc public var currentGame: String?
     @objc public var httpsPort: ushort = 0
@@ -35,7 +36,9 @@ public class TemporaryHost: NSObject {
 
     @objc public var name = ""
 
+    // Only serverinfo supplies a PC identifier. A local ID is for transient UI use only.
     @objc public var uuid = ""
+    private let pendingID = UUID().uuidString
 
     public var appList = OrderedSet<TemporaryApp>()
 
@@ -52,8 +55,6 @@ public class TemporaryHost: NSObject {
 
     override init() { // Default initializer
         super.init()
-        self.uuid = UUID().uuidString
-        //Log(LOG_DEBUG, "TemporaryHost:init - Generated new UUID: %@", self.uuid)
         self.name = "New Host" // Default name for NEW hosts!
     }
 
@@ -66,15 +67,11 @@ public class TemporaryHost: NSObject {
         self.mac = host.mac
         self.name = host.name ?? "Unnamed Host" // Default to "Unnamed Host" if Core Data name is nil!
         self.uuid = host.uuid ?? ""
-//        if self.uuid.isEmpty {
-  //          self.uuid = UUID().uuidString
-            //Log(LOG_DEBUG, "TemporaryHost:init(fromHost) - MoonlightHost UUID was empty, generated new UUID: //      } else {
-            //Log(LOG_DEBUG, "TemporaryHost:init(fromHost) - Using existing MoonlightHost UUID: %@", self.uuid)
-        //}
 
         self.serverCodecModeSupport = host.serverCodecModeSupport
         self.serverCert = host.serverCert
-        self.pairState = (host.serverCert != nil) ? PairState(rawValue: host.pairState as! Int32)! : PairState.unpaired
+        self.pairState = host.serverCert == nil ? .unpaired :
+            (PairState(rawValue: host.pairState?.int32Value ?? 0) ?? .unknown)
 
 
         // Older clients stored a non-URL-escaped IPv6 string. Try to detect that and fix it up.
@@ -118,7 +115,10 @@ public class TemporaryHost: NSObject {
         parentHost.name = self.name
         parentHost.uuid = self.uuid
             
-        parentHost.pairState = NSNumber(value: self.pairState.rawValue)
+        // HTTP discovery cannot invalidate a pairing saved by another instance.
+        if self.serverCert != nil || parentHost.serverCert == nil {
+            parentHost.pairState = NSNumber(value: self.pairState.rawValue)
+        }
     }
     
 
@@ -141,5 +141,5 @@ public class TemporaryHost: NSObject {
 
 extension TemporaryHost: @preconcurrency Identifiable {
     /// `id` for Identifiable conformance is the `uuid`.
-    public var id: String { self.uuid }
+    public var id: String { uuid.isEmpty ? pendingID : uuid }
 }

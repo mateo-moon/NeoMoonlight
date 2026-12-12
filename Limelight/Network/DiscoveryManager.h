@@ -25,6 +25,7 @@
 - (void) stopDiscoveryBlocking;
 - (void) resetDiscoveryState;
 - (BOOL) addHostToDiscovery:(TemporaryHost*)host;
+- (TemporaryHost*) registerResolvedHost:(TemporaryHost*)host;
 - (void) removeHostFromDiscovery:(TemporaryHost*)host;
 - (void) pauseDiscoveryForHost:(TemporaryHost *)host;
 - (void) resumeDiscoveryForHost:(TemporaryHost *)host;

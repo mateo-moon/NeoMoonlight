@@ -440,10 +440,10 @@ struct ComputerView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             
             VStack(spacing: 15) {
-            Label("Offline", systemImage: "desktopcomputer.trianglebadge.exclamationmark")
+            Label(host.connectionIssue == nil ? "Offline" : "Connection failed", systemImage: "desktopcomputer.trianglebadge.exclamationmark")
                 .font(.title2)
                 .foregroundColor(.red) // Clear offline indicator
-            Text("Moonlight cannot connect to this computer. Ensure it is turned on and connected to the network.")
+            Text(host.connectionIssue ?? "Moonlight cannot connect to this computer. Ensure it is turned on and connected to the network.")
                 .font(.body)
                 .multilineTextAlignment(.center)
                 .foregroundColor(.white.opacity(0.8))

@@ -18,7 +18,39 @@
     [super parseData];
 }
 
+- (NSString *)serverIdentifier {
+    return [[self getStringTag:TAG_UNIQUE_ID] trim];
+}
+
+- (NSString *)connectionIssueForHost:(TemporaryHost *)host {
+    if (self.statusCode == NSURLErrorServerCertificateUntrusted ||
+        self.statusCode == NSURLErrorServerCertificateHasUnknownRoot ||
+        self.statusCode == NSURLErrorServerCertificateHasBadDate) {
+        return @"Could not verify the PC certificate. Check the PC and address before pairing again.";
+    }
+    if (self.statusCode == 401 || self.statusCode == NSURLErrorClientCertificateRejected) {
+        return @"The PC rejected this client. Check the device entry on the PC and refresh its status.";
+    }
+    if (![self isStatusOk]) {
+        return self.statusMessage ?: @"Could not connect to the PC.";
+    }
+    NSString *identifier = self.serverIdentifier;
+    if (!identifier.length) {
+        return @"The PC did not return a computer ID.";
+    }
+    if (host.uuid.length && ![host.uuid isEqualToString:identifier]) {
+        return @"A different PC answered at this address. Check the saved address.";
+    }
+    NSString *status = [self getStringTag:TAG_PAIR_STATUS];
+    if (![status isEqualToString:@"0"] && ![status isEqualToString:@"1"]) {
+        return @"The PC did not return a valid pairing status.";
+    }
+    return nil;
+}
+
 - (void) populateHost:(TemporaryHost*)host {
+    if ([self connectionIssueForHost:host]) return;
+    host.connectionIssue = nil;
     NSString *hostnameFromResponse = [[self getStringTag:TAG_HOSTNAME] trim];
 
     // Check if hostnameFromResponse is valid (not nil and not empty after trimming)
@@ -31,7 +63,9 @@
         host.name = @"Unnamed Host";
     }
 
-    host.uuid = [[self getStringTag:TAG_UNIQUE_ID] trim];
+    if (!host.uuid.length) {
+        host.uuid = self.serverIdentifier;
+    }
     host.mac = [[self getStringTag:TAG_MAC_ADDRESS] trim];
     host.currentGame = [[self getStringTag:TAG_CURRENT_GAME] trim];
 
@@ -100,12 +134,8 @@
     // GFE uses the Mjolnir codename in their state enum values
     host.isNvidiaServerSoftware = [state containsString:@"MJOLNIR"];
 
-    NSInteger pairStatus;
-    if ([self getIntTag:TAG_PAIR_STATUS value:&pairStatus]) {
-        host.pairState = pairStatus ? PairStatePaired : PairStateUnpaired;
-    } else {
-        host.pairState = PairStateUnknown;
-    }
+    host.pairState = host.serverCert.length && [[self getStringTag:TAG_PAIR_STATUS] isEqualToString:@"1"]
+        ? PairStatePaired : PairStateUnpaired;
 
     NSString *serverCodecModeString = [self getStringTag:@"ServerCodecModeSupport"];
     if (serverCodecModeString != nil) {

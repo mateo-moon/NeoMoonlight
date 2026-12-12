@@ -10,6 +10,7 @@
 
 @class HttpRequest;
 @class HttpResponse;
+@class ServerInfoResponse;
 @class StreamConfiguration;
 @class TemporaryHost;
 
@@ -26,6 +27,7 @@
 - (NSURLRequest*) newPairChallenge;
 - (NSURLRequest*) newAppListRequest;
 - (NSURLRequest*) newServerInfoRequest:(bool)fastFail;
+- (ServerInfoResponse*) queryServerInfo:(BOOL)fastFail NS_SWIFT_NAME(queryServerInfo(fastFail:));
 - (NSURLRequest*) newHttpServerInfoRequest:(bool)fastFail;
 - (NSURLRequest*) newHttpServerInfoRequest;
 - (NSURLRequest*) newLaunchOrResumeRequest:(NSString*)verb config:(StreamConfiguration*)config;

@@ -30,23 +30,30 @@
 }
 
 - (void) main {
-    // We have to call startPairing before calling any other _callback functions
-    NSString* PIN = [self generatePIN];
+    // The legacy UIKit callback expects its dialog to exist before any result.
+#if !TARGET_OS_VISION
+    NSString *PIN = [self generatePIN];
     [_callback startPairing:PIN];
-    
-    ServerInfoResponse* serverInfoResp = [[ServerInfoResponse alloc] init];
-    [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[_httpManager newServerInfoRequest:false]
-                                               fallbackError:401 fallbackRequest:[_httpManager newHttpServerInfoRequest]]];
+#endif
+    ServerInfoResponse* serverInfoResp = [_httpManager queryServerInfo:NO];
     if ([serverInfoResp isStatusOk]) {
-        if (![[serverInfoResp getStringTag:@"PairStatus"] isEqual:@"1"]) {
+        NSString *status = [serverInfoResp getStringTag:TAG_PAIR_STATUS];
+        if ([status isEqualToString:@"0"]) {
             NSString* appversion = [serverInfoResp getStringTag:@"appversion"];
-            if (appversion == nil) {
+            if (!appversion.length) {
                 [_callback pairFailed:@"Missing XML element"];
                 return;
-            }            
+            }
+#if TARGET_OS_VISION
+            // A successful recheck of an existing pairing never needs a PIN.
+            NSString *PIN = [self generatePIN];
+            [_callback startPairing:PIN];
+#endif
             [self initiatePairWithPin:PIN forServerMajorVersion:[[appversion substringToIndex:1] intValue] withState:[serverInfoResp getStringTag:@"state"]];
-        } else {
+        } else if ([status isEqualToString:@"1"]) {
             [_callback alreadyPaired];
+        } else {
+            [_callback pairFailed:@"The PC did not return a valid pairing status."];
         }
     }
     else {

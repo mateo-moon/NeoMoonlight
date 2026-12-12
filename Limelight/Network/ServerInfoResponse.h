@@ -25,7 +25,9 @@
 
 @interface ServerInfoResponse : HttpResponse <Response>
 
-- (void) populateWithData:(NSData *)data;
-- (void) populateHost:(TemporaryHost*)host;
+- (void) populateWithData:(NSData * _Nonnull)data;
+- (NSString * _Nullable)serverIdentifier;
+- (NSString * _Nullable)connectionIssueForHost:(TemporaryHost * _Nonnull)host NS_SWIFT_NAME(connectionIssue(for:));
+- (void) populateHost:(TemporaryHost * _Nonnull)host;
 
 @end

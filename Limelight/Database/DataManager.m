@@ -105,6 +105,7 @@ realitykitRendererAnimateOpening:(BOOL)realitykitRendererAnimateOpening
 }
 
 - (void) updateHost:(TemporaryHost *)host {
+    if (!host.uuid.length) return;
     [_managedObjectContext performBlockAndWait:^{
         // Add a new persistent managed object if one doesn't exist
         MoonlightHost* parent = [self getHostForTemporaryHost:host withHostRecords:[self fetchRecords:@"Host"]];
@@ -236,8 +237,17 @@ realitykitRendererAnimateOpening:(BOOL)realitykitRendererAnimateOpening
     [_managedObjectContext performBlockAndWait:^{
         NSArray *hosts = [self fetchRecords:@"Host"];
         
+        NSMutableDictionary<NSString *, NSNumber *> *indices = [NSMutableDictionary dictionary];
         for (MoonlightHost* host in hosts) {
-            [tempHosts addObject:[[TemporaryHost alloc] initFromHost:host]];
+            if (!host.uuid.length) continue;
+            NSNumber *index = indices[host.uuid];
+            if (!index) {
+                indices[host.uuid] = @(tempHosts.count);
+                [tempHosts addObject:[[TemporaryHost alloc] initFromHost:host]];
+            } else if (host.serverCert && ![tempHosts[index.unsignedIntegerValue] serverCert]) {
+                // Keep one card, preferring the record that can authenticate the PC.
+                tempHosts[index.unsignedIntegerValue] = [[TemporaryHost alloc] initFromHost:host];
+            }
         }
     }];
     
@@ -246,13 +256,14 @@ realitykitRendererAnimateOpening:(BOOL)realitykitRendererAnimateOpening
 
 // Only call from within performBlockAndWait!!!
 - (MoonlightHost*) getHostForTemporaryHost:(TemporaryHost*)tempHost withHostRecords:(NSArray*)hosts {
+    MoonlightHost *match = nil;
     for (MoonlightHost* host in hosts) {
         if ([tempHost.uuid isEqualToString:host.uuid]) {
-            return host;
+            if (host.serverCert) return host;
+            if (!match) match = host;
         }
     }
-    
-    return nil;
+    return match;
 }
 
 // Only call from within performBlockAndWait!!!

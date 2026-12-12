@@ -270,41 +270,8 @@ struct CoopJoinView: View {
                 // Join the SharePlay session first
                 try await coordinator.joinPendingSession(session)
                 
-                // Check if already paired with this PC
-                let existingHost = await checkIfAlreadyPaired(
-                    address: session.hostPCAddress,
-                    name: session.hostPCName
-                )
-                
-                let host: TemporaryHost
-                
-                if let existingHost = existingHost {
-                    // ✅ Already paired - update connection info from session
-                    print("[CoopJoin] Already paired with \(session.hostPCName), updating connection info")
-                    print("[CoopJoin] Mode: \(session.connectionMode), Address: \(session.hostPCAddress)")
-                    
-                    // Clean the address: Strip port if included (format: "IP:PORT")
-                    let rawAddr = session.hostPCAddress
-                    let cleanIP = rawAddr.components(separatedBy: ":").first ?? rawAddr
-                    
-                    // Use the cleaned IP for address fields
-                    existingHost.address = cleanIP
-                    existingHost.activeAddress = session.hostPCAddress  // Keep original for HTTP calls
-                    existingHost.httpsPort = session.hostPCPort
-                    connectionProgress = "Already paired - launching stream..."
-                    host = existingHost
-                } else {
-                    // ❌ NOT paired - need PIN flow
-                    print("[CoopJoin] Not paired - starting PIN flow")
-                    connectionProgress = "Pairing with \(session.hostPCName)..."
-                    
-                    host = try await pairWithHostUsingPIN(
-                        address: session.hostPCAddress,
-                        name: session.hostPCName,
-                        port: session.hostPCPort
-                    )
-                }
-                
+                let host = try await connectedHost(for: session)
+
                 // Create app reference
                 let app = TemporaryApp(id: session.appID, name: session.appName)
                 app.maybeHost = host
@@ -361,80 +328,24 @@ struct CoopJoinView: View {
         }
     }
     
-    /// Check if guest is already paired with this PC
-    /// Returns host only if it has a valid serverCert (actually paired, not just discovered)
-    private func checkIfAlreadyPaired(address: String, name: String) async -> TemporaryHost? {
-        return await withCheckedContinuation { continuation in
-            // Check all saved hosts for matching address
-            let dataManager = DataManager()
-            guard let allHosts = dataManager.getHosts() else {
-                print("[CoopJoin] No hosts found in database")
-                continuation.resume(returning: nil)
-                return
-            }
-            
-            print("[CoopJoin] Checking \(allHosts.count) saved hosts for pairing")
-            
-            for host in allHosts {
-                print("[CoopJoin] Checking host: \(host.name), address: \(host.address ?? "nil"), localAddress: \(host.localAddress ?? "nil"), serverCert: \(host.serverCert != nil ? "YES" : "NO")")
-                
-                // Match by address or name
-                let addressMatch = host.address == address || 
-                                   host.localAddress == address ||
-                                   host.externalAddress == address ||
-                                   host.name == name
-                
-                if addressMatch {
-                    print("[CoopJoin] Address match found for \(name)")
-                    
-                    // Must have a valid serverCert to be considered "paired"
-                    if host.serverCert != nil {
-                        print("[CoopJoin] ✅ Host has valid serverCert - using existing pairing")
-                        continuation.resume(returning: host)
-                        return
-                    } else {
-                        print("[CoopJoin] ❌ Host has NO serverCert - not paired, will show PIN")
-                    }
-                }
-            }
-            
-            print("[CoopJoin] No valid pairing found for \(name) - will show PIN prompt")
-            continuation.resume(returning: nil)
+    /// Reuse a pairing only after resolving the server ID and checking the saved pin.
+    private func connectedHost(for session: MoonlightCoopActivity) async throws -> TemporaryHost {
+        let candidate = TemporaryHost()
+        candidate.name = session.hostPCName
+        candidate.address = session.hostPCAddress
+        candidate.activeAddress = session.hostPCAddress
+        candidate.httpsPort = session.hostPCPort
+        guard let host = await viewModel.resolveCoopHost(candidate) else {
+            throw CoopError.hostNotFound
         }
-    }
-    
-    /// Pair with host using PIN flow
-    private func pairWithHostUsingPIN(address: String, name: String, port: UInt16) async throws -> TemporaryHost {
-        // Strip port from address if it's included (format: "IP:PORT")
-        let cleanAddress = address.components(separatedBy: ":").first ?? address
-        
-        // HttpManager expects activeAddress in "IP:PORT" format for HTTP port (47989)
-        let httpPort: UInt16 = 47989
-        let activeAddressWithPort = "\(cleanAddress):\(httpPort)"
-        
-        print("[CoopJoin] Starting PIN pairing with \(name) at \(cleanAddress)")
-        
-        // Create temporary host for pairing
-        let host = TemporaryHost()
-        host.name = name
-        host.address = cleanAddress
-        host.activeAddress = activeAddressWithPort  // Format: "IP:47989" for HTTP
-        host.localAddress = activeAddressWithPort
-        host.httpsPort = port  // HTTPS port (47984)
-        
-        // Add host to viewModel.hosts so updateHost can save serverCert to database after pairing
-        // This ensures the pairing persists and guest won't need PIN next time
-        await MainActor.run {
-            if !viewModel.hosts.contains(where: { $0.uuid == host.uuid }) {
-                viewModel.hosts.append(host)
-            }
-            viewModel.tryPairHost(host)
+        if host.serverCert != nil {
+            await viewModel.updateHost(host: host, force: true)
+            if host.state == .online && host.pairState == .paired { return host }
+            if host.state == .offline { throw CoopError.hostNotFound }
         }
-        
-        // Wait for PIN to be generated (usually instant)
-        let pin = try await waitForPIN(timeout: 5.0)
-        
-        print("[CoopJoin] PIN generated: \(pin)")
+
+        viewModel.tryPairHost(host)
+        guard let pin = try await waitForPIN(host: host, timeout: 15.0) else { return host }
         connectionProgress = "PIN: \(pin)\n\nTell host to enter this PIN in Sunshine"
         
         // Poll for pairing approval (host enters PIN in Sunshine)
@@ -451,11 +362,13 @@ struct CoopJoinView: View {
     }
     
     /// Wait for PIN to be generated by PairManager
-    private func waitForPIN(timeout: TimeInterval) async throws -> String {
+    private func waitForPIN(host: TemporaryHost, timeout: TimeInterval) async throws -> String? {
         let startTime = Date()
         
         while Date().timeIntervalSince(startTime) < timeout {
-            let pin = await MainActor.run { viewModel.currentPin }
+            if host.state == .offline { throw CoopError.hostNotFound }
+            if host.pairState == .paired && host.serverCert != nil { return nil }
+            let pin = viewModel.currentPin
             if !pin.isEmpty {
                 return pin
             }
@@ -472,7 +385,7 @@ struct CoopJoinView: View {
         while Date().timeIntervalSince(startTime) < timeout {
             // Check if pairing completed successfully
             let pairingComplete = await MainActor.run {
-                !viewModel.pairingInProgress && host.serverCert != nil
+                !viewModel.pairingInProgress && host.serverCert != nil && host.pairState == .paired
             }
             
             if pairingComplete {
@@ -481,7 +394,7 @@ struct CoopJoinView: View {
             
             // Check if pairing failed
             let pairingFailed = await MainActor.run {
-                !viewModel.pairingInProgress && host.serverCert == nil && viewModel.currentPin == nil
+                !viewModel.pairingInProgress && viewModel.currentPin.isEmpty
             }
             
             if pairingFailed {

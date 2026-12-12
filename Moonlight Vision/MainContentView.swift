@@ -367,7 +367,6 @@ struct MainContentView: View {
                 return
             }
             
-            viewModel.loadSavedHosts()
             if !viewModel.activelyStreaming {
                 viewModel.beginRefresh()
             }

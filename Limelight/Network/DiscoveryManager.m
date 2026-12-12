@@ -47,7 +47,7 @@
     {
         [self addHostToDiscovery:host];
     }
-    [_callback updateAllHosts:_hostQueue];
+    [_callback updateAllHosts:[_hostQueue copy]];
     
     _opQueue = [[NSOperationQueue alloc] init];
     _mdnsMan = [[MDNSManager alloc] initWithCallback:self];
@@ -130,9 +130,7 @@
 
 - (ServerInfoResponse*) getServerInfoResponseForAddress:(NSString*)address {
     HttpManager* hMan = [[HttpManager alloc] initWithAddress:address httpsPort:0 serverCert:nil];
-    ServerInfoResponse* serverInfoResponse = [[ServerInfoResponse alloc] init];
-    [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResponse withUrlRequest:[hMan newServerInfoRequest:false] fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest]]];
-    return serverInfoResponse;
+    return [hMan queryServerInfo:NO];
 }
 
 - (void) discoverHost:(NSString *)hostAddress withCallback:(void (^)(TemporaryHost *, NSString*))callback {
@@ -147,7 +145,7 @@
     ServerInfoResponse* serverInfoResponse = [self getServerInfoResponseForAddress:hostAddress];
     
     TemporaryHost* host = nil;
-    if ([serverInfoResponse isStatusOk]) {
+    if ([serverInfoResponse isStatusOk] && serverInfoResponse.serverIdentifier.length) {
         host = [[TemporaryHost alloc] init];
         host.activeAddress = host.address = hostAddress;
         host.state = StateOnline;
@@ -273,8 +271,19 @@
         return NO;
     }
     
-    TemporaryHost *existingHost = [self getHostInDiscovery:host.uuid];
-    if (existingHost != nil) {
+    TemporaryHost *existingHost;
+    @synchronized (_hostQueue) {
+        // mDNS, Add PC and co-op can all finish resolving the same PC concurrently.
+        existingHost = [self getHostInDiscovery:host.uuid];
+        if (!existingHost) {
+            [_hostQueue addObject:host];
+            if (shouldDiscover) {
+                [_opQueue addOperation:[self createWorkerForHost:host]];
+            }
+            return YES;
+        }
+    }
+    if (existingHost != host) {
         // NB: Our logic here depends on the fact that we never propagate
         // the entire TemporaryHost to existingHost. In particular, when mDNS
         // discovers a PC and we poll it, we will do so over HTTP which will
@@ -282,7 +291,7 @@
         // are accurate though.
         
         // Update address of existing host
-        dispatch_sync(dispatch_get_main_queue(), ^{
+        void (^updateAddresses)(void) = ^{
             if (host.address != nil) {
                 existingHost.address = host.address;
             }
@@ -295,20 +304,18 @@
             if (host.externalAddress != nil) {
                 existingHost.externalAddress = host.externalAddress;
             }
-            existingHost.activeAddress = host.activeAddress;
-            existingHost.state = host.state;
-        });
-        return NO;
+            if (host.activeAddress) existingHost.activeAddress = host.activeAddress;
+            if (host.httpsPort) existingHost.httpsPort = host.httpsPort;
+        };
+        if ([NSThread isMainThread]) updateAddresses();
+        else dispatch_async(dispatch_get_main_queue(), updateAddresses);
     }
-    else {
-        @synchronized (_hostQueue) {
-            [_hostQueue addObject:host];
-            if (shouldDiscover) {
-                [_opQueue addOperation:[self createWorkerForHost:host]];
-            }
-        }
-        return YES;
-    }
+    return NO;
+}
+
+- (TemporaryHost *)registerResolvedHost:(TemporaryHost *)host {
+    [self addHostToDiscovery:host];
+    return [self getHostInDiscovery:host.uuid];
 }
 
 - (void) removeHostFromDiscovery:(TemporaryHost *)host {
@@ -344,7 +351,7 @@
         [_pausedHosts removeObject:host];
         
         // Start discovery again
-        if (shouldDiscover) {
+        if (shouldDiscover && [self getHostInDiscovery:host.uuid] == host) {
             [_opQueue addOperation:[self createWorkerForHost:host]];
         }
     }
@@ -357,10 +364,12 @@
     // Since this is on a background thread, we do not need to use the opQueue
     DiscoveryWorker* worker = (DiscoveryWorker*)[self createWorkerForHost:host];
     [worker discoverHost];
+    // A failed probe must never enter the queue under a temporary ID.
+    if (host.state != StateOnline || !host.uuid.length) return;
     if ([self addHostToDiscovery:host]) {
         Log(LOG_I, @"Found new host through MDNS: %@:", host.name);
         @synchronized (_hostQueue) {
-            [_callback updateAllHosts:_hostQueue];
+            [_callback updateAllHosts:[_hostQueue copy]];
         }
     } else {
         Log(LOG_D, @"Found existing host through MDNS: %@", host.name);

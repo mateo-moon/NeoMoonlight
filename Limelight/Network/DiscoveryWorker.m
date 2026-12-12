@@ -10,7 +10,6 @@
 #import "Utils.h"
 #import "HttpManager.h"
 #import "ServerInfoResponse.h"
-#import "HttpRequest.h"
 #import "DataManager.h"
 #import "Moonlight-Swift.h"
 
@@ -90,70 +89,61 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
 }
 
 - (void) discoverHost {
-    Log(LOG_I, @"DiscoveryWorker: discoverHost started for host: %@, UUID: %@", _host.name, _host.uuid);
-
-    BOOL receivedResponse = NO;
+    BOOL resolving = !_host.uuid.length;
+    NSData *certificate = _host.serverCert;
     NSArray *addresses = [self getHostAddressList];
-    
-    Log(LOG_D, @"%@ has %d unique addresses", _host.name, [addresses count]);
-    
-    // Give the PC 2 tries to respond before declaring it offline if we've seen it before.
-    // If this is an unknown PC, update the status after 1 attempt to get the UI refreshed quickly.
-    for (int i = 0; i < (_host.state == StateUnknown ? 1 : 2); i++) {
+    ServerInfoResponse *reply = nil;
+    NSString *activeAddress = nil;
+    NSString *issue = nil;
+
+    // Retry an initial timeout without publishing an unresolved host.
+    for (int attempt = 0; attempt < 2 && !reply; attempt++) {
         for (NSString *address in addresses) {
-            if (self.cancelled) {
-                // Get out without updating the status because
-                // it might not have finished checking the various
-                // addresses
-                return;
+            if (self.cancelled) return;
+            HttpManager *manager = [[HttpManager alloc] initWithAddress:address
+                                                              httpsPort:0
+                                                             serverCert:certificate];
+            ServerInfoResponse *response = [manager queryServerInfo:YES];
+            NSString *error = [response connectionIssueForHost:_host];
+            if (error) {
+                if (!issue) issue = error;
+                continue;
             }
-            
-            ServerInfoResponse* serverInfoResp = [self requestInfoAtAddress:address cert:_host.serverCert];
-            receivedResponse = [self checkResponse:serverInfoResp];
-            if (receivedResponse) {
-                _host.activeAddress = address;
-                [serverInfoResp populateHost:_host];
-                
-                // Update the database using the response
-                DataManager *dataManager = [[DataManager alloc] init];
-                [dataManager updateHost:_host];
-                break;
-            }
-        }
-        
-        if (receivedResponse) {
-            Log(LOG_D, @"Received serverinfo response on try %d", i);
+            reply = response;
+            activeAddress = address;
             break;
         }
     }
 
-    _host.state = receivedResponse ? StateOnline : StateOffline;
-    if (receivedResponse) {
-        Log(LOG_D, @"Received response from: %@\n{\n\t address:%@ \n\t localAddress:%@ \n\t externalAddress:%@ \n\t ipv6Address:%@ \n\t uuid:%@ \n\t mac:%@ \n\t pairState:%d \n\t online:%d \n\t activeAddress:%@ \n}", _host.name, _host.address, _host.localAddress, _host.externalAddress, _host.ipv6Address, _host.uuid, _host.mac, _host.pairState, _host.state, _host.activeAddress);
-    }
-}
-
-- (ServerInfoResponse*) requestInfoAtAddress:(NSString*)address cert:(NSData*)cert {
-    HttpManager* hMan = [[HttpManager alloc] initWithAddress:address httpsPort:0 serverCert:cert];
-    ServerInfoResponse* response = [[ServerInfoResponse alloc] init];
-    [hMan executeRequestSynchronously:[HttpRequest requestForResponse:response
-                                                       withUrlRequest:[hMan newServerInfoRequest:true]
-                                       fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest]]];
-    return response;
-}
-
-- (BOOL) checkResponse:(ServerInfoResponse*)response {
-    
-    if ([response isStatusOk]) {
-        return YES;
-        // Force yes because apple's .local finding messes up network discovery on vision os
-        if ((_host.uuid == nil || [[response getStringTag:TAG_UNIQUE_ID] isEqualToString:_host.uuid])) {
-            return YES;
-        } else {
-            Log(LOG_I, @"Received response from incorrect host: %@ but ignoring the expected: %@", [response getStringTag:TAG_UNIQUE_ID], _host.uuid);
+    if (self.cancelled) return;
+    if (resolving) {
+        // This object belongs only to the mDNS probe. A saved host with the
+        // returned ID may already have a certificate and a verified state.
+        if (reply) {
+            _host.activeAddress = activeAddress;
+            [reply populateHost:_host];
         }
+        _host.state = reply ? StateOnline : StateOffline;
+        return;
     }
-    return NO;
+
+    // Only the canonical worker may update a published host. A pause, removal
+    // or completed pairing invalidates replies that were already in flight.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        TemporaryHost *host = self->_host;
+        NSData *currentCert = host.serverCert;
+        if (self.cancelled || host.updatePending ||
+            (currentCert != certificate && ![currentCert isEqualToData:certificate])) return;
+        if (reply) {
+            host.activeAddress = activeAddress;
+            [reply populateHost:host];
+            host.state = StateOnline;
+            [[[DataManager alloc] init] updateHost:host];
+        } else {
+            host.connectionIssue = issue;
+            host.state = StateOffline;
+        }
+    });
 }
 
 @end
