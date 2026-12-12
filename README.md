@@ -1,3 +1,7 @@
+> **Development fork for Apple Vision Pro**
+>
+> This branch builds **Neo Moonlight Dev** alongside the TestFlight app. It changes curved HDR, PC discovery and pairing. See [building and testing the fork](VISIONOS.md). The TestFlight links below install the upstream app.
+
 ![banner](https://github.com/NeoVectorX/NeoMoonlight/raw/main/NeoMoonlight-Banner3.png)
 
 # Neo Moonlight (Vision Pro XrOS Fork)
