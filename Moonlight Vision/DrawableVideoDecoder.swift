@@ -32,7 +32,9 @@ struct HDRParams {
     var brightness: Float
     var pqExposure: Float  // PQ-only exposure trim; 1.0 = neutral
     var mode: Int32
-    /// Bit 0 (`1`): Reference HDR — minimal client grading (PQ + gamut + tone map only). See `Shaders.metal` `FullHDRParams.hdrGradeFlags`.
+    /// Matches FullHDRParams.hdrGradeFlags in Shaders.metal.
+    static let reference: UInt32 = 1
+    static let linearEDR: UInt32 = 2
     var hdrGradeFlags: UInt32 = 0
 }
 
@@ -71,68 +73,6 @@ private struct ShaderHDRParams {
     var padHdrMeta:     SIMD2<Float> = .zero
     var yuvMatrix:      simd_float3x3  // Precomputed YUV→RGB matrix (CPU-selected)
     var yuvOffset:      simd_float3    // Subtract before matrix multiply
-}
-
-// Build the YUV→RGB matrix and offset for the given format on the CPU.
-// Shared by DrawableVideoDecoder (RealityKit path) and MetalVideoDecoderRenderer (UIKit path).
-// Eliminates all if/else branching in the fragment shader.
-// Coefficients from ITU-R BT.709-6, BT.2020-2, BT.601-7.
-func buildYUVMatrix(matrixType: UInt32, isFullRange: Bool, is10Bit: Bool) -> (simd_float3x3, simd_float3) {
-    let yBlack:  Float = isFullRange ? 0.0        : (is10Bit ? 64.0  / 1023.0 : 16.0  / 255.0)
-    let uvCenter: Float =               is10Bit ? 512.0 / 1023.0 : 128.0 / 255.0
-    let yScale:  Float = isFullRange ? 1.0        : (is10Bit ? 1023.0 / 876.0  : 255.0 / 219.0)
-
-    let offset = simd_float3(yBlack, uvCenter, uvCenter)
-
-    let m: simd_float3x3
-    switch matrixType {
-    case 1: // BT.2020
-        if isFullRange {
-            m = simd_float3x3(columns: (
-                simd_float3( 1.0,      1.0,      1.0     ),
-                simd_float3( 0.0,     -0.164553, 1.8814  ),
-                simd_float3( 1.4746,  -0.571353, 0.0     )
-            ))
-        } else {
-            let s = yScale
-            m = simd_float3x3(columns: (
-                simd_float3( s,        s,        s       ),
-                simd_float3( 0.0,     -0.18732610 * s, 2.14177232 * s ),
-                simd_float3( 1.67867411 * s, -0.65042432 * s, 0.0 )
-            ))
-        }
-    case 2: // BT.601 / SMPTE-C
-        if isFullRange {
-            m = simd_float3x3(columns: (
-                simd_float3( 1.0,      1.0,      1.0     ),
-                simd_float3( 0.0,     -0.344136, 1.77200 ),
-                simd_float3( 1.40200, -0.714136, 0.0     )
-            ))
-        } else {
-            let s = yScale
-            m = simd_float3x3(columns: (
-                simd_float3( s,        s,        s       ),
-                simd_float3( 0.0,     -0.391762 * s, 2.017232 * s ),
-                simd_float3( 1.596027 * s, -0.812968 * s, 0.0 )
-            ))
-        }
-    default: // BT.709
-        if isFullRange {
-            m = simd_float3x3(columns: (
-                simd_float3( 1.0,      1.0,      1.0     ),
-                simd_float3( 0.0,     -0.187324, 1.8556  ),
-                simd_float3( 1.5748,  -0.468124, 0.0     )
-            ))
-        } else {
-            let s = yScale
-            m = simd_float3x3(columns: (
-                simd_float3( s,        s,        s       ),
-                simd_float3( 0.0,     -0.21324861 * s, 2.11240179 * s ),
-                simd_float3( 1.79274107 * s, -0.53290933 * s, 0.0 )
-            ))
-        }
-    }
-    return (m, offset)
 }
 
 // Must match FullHDRParams in Shaders.metal exactly.

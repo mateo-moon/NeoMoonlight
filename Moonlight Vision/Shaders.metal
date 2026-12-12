@@ -51,7 +51,7 @@ struct FullHDRParams {
     float brightness;   // Additive brightness offset (0.0 = neutral)
     float pqExposure;   // Global exposure trim (1.0 = neutral); applies to both HDR and SDR paths
     int   mode;         // UIKit / preset mode (unchanged)
-    uint  hdrGradeFlags;// bit0 = Reference HDR: PQ + gamut + tone map only (no client grade / trims)
+    uint  hdrGradeFlags; // bit 0 skips grading, bit 1 passes linear PQ output to the curved 2D screen
 };
 
 struct CopyVertexOut {
@@ -363,6 +363,7 @@ inline float3 processFrame(
 ) {
     float3 finalColor;
     const uint kHDRGradeReference = 1u;
+    const uint kHDRLinearEDR = 2u;
     bool referenceHdr = (full.hdrGradeFlags & kHDRGradeReference) != 0u;
 
     if (p.isPQ == 1u) {
@@ -379,7 +380,11 @@ inline float3 processFrame(
             ? max(BT2020_TO_DISPLAYP3 * edr, float3(0.0))
             : max(BT709_TO_DISPLAYP3  * edr, float3(0.0));
 
-        if (referenceHdr) {
+        if (referenceHdr && (full.hdrGradeFlags & kHDRLinearEDR) != 0u) {
+            // Reference white is 203 nits. Preserve the linear EDR ramp and
+            // use the common safety ceiling below, without a second shoulder.
+            finalColor = colorP3;
+        } else if (referenceHdr) {
             // Reference: PQ + gamut + dedicated tone map (no panel sliders). TM tuned slightly
             // punchier than the Enhanced default map + mild chroma recovery (see uchimuraToneMapReference).
             finalColor = uchimuraToneMapReference(colorP3, p.edrHeadroom, p.maxContentNits, p.maxFrameAvgNits);

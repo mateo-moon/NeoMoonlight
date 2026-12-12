@@ -95,7 +95,7 @@ class HDRSettings: ObservableObject {
         didSet { persistActivePresetTrim(key: "pqExposure", value: pqExposure) }
     }
 
-    /// Minimal client grading: PQ + gamut + one tone map (no panel boost/sat/con/radial in shader).
+    /// Skip panel grading. The curved 2D screen also bypasses artistic tone mapping.
     @Published var referenceHDR: Bool {
         didSet { UserDefaults.standard.set(referenceHDR, forKey: "hdrReferenceMode") }
     }
@@ -107,7 +107,7 @@ class HDRSettings: ObservableObject {
 
     private static let activeSlotKey = "hdrPreset.activeSlot"
 
-    init() {
+    init(defaultReferenceHDR: Bool = false) {
         Self.runLegacyTrimsMigrationIfNeeded()
         Self.initializePresetsIfNeeded()
 
@@ -125,7 +125,7 @@ class HDRSettings: ObservableObject {
         pqExposure = values.pqExposure
         isApplyingPresetLoad = false
 
-        referenceHDR = UserDefaults.standard.bool(forKey: "hdrReferenceMode")
+        referenceHDR = UserDefaults.standard.object(forKey: "hdrReferenceMode") as? Bool ?? defaultReferenceHDR
     }
 
     func save() {

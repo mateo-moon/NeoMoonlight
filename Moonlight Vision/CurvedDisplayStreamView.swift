@@ -1022,7 +1022,7 @@ struct _CurvedDisplayStreamView: View {
         params: HDRParams(boost: 1.0, contrast: 1.0, saturation: 1.0, brightness: 0.0, pqExposure: 1.0, mode: 0)
     )
     @StateObject private var hdrParams = HDRTestParams()
-    @StateObject private var hdrPanelSettings = HDRSettings()
+    @StateObject private var hdrPanelSettings = HDRSettings(defaultReferenceHDR: true)
     @StateObject private var screenPresetSettings = ScreenPresetSettings()
     @State private var showScreenPresetPanel = false
     @State private var screenPresetRenamingActive = false
@@ -1416,7 +1416,10 @@ struct _CurvedDisplayStreamView: View {
                 self.renderGateOpen = true
                 handleActiveStreaming(oldValue: oldValue, newValue: newValue)
             }
-            .onChange(of: videoMode) { _, _ in updateScreenMaterial() }
+            .onChange(of: videoMode) { _, _ in
+                updateHDRParamsFromPanel()
+                updateScreenMaterial()
+            }
         
         let interactivityChangesApplied = dimChangesApplied
             .onChange(of: showMenuPanel) { _, _ in updateScreenInteractivity() }
@@ -1485,7 +1488,10 @@ struct _CurvedDisplayStreamView: View {
             .onChange(of: hdrPanelSettings.contrast)    { _, _ in updateHDRParamsFromPanel() }
             .onChange(of: hdrPanelSettings.saturation)  { _, _ in updateHDRParamsFromPanel() }
             .onChange(of: hdrPanelSettings.pqExposure)  { _, _ in updateHDRParamsFromPanel() }
-            .onChange(of: hdrPanelSettings.referenceHDR) { _, _ in updateHDRParamsFromPanel() }
+            .onChange(of: hdrPanelSettings.referenceHDR) { _, _ in
+                updateHDRParamsFromPanel()
+                updateScreenMaterial()
+            }
 
         return stateChangesApplied
     }
@@ -4819,7 +4825,7 @@ struct _CurvedDisplayStreamView: View {
 
     private func refreshAfterResume() {
         LiRequestIdrFrame()
-        rebindScreenMaterial()
+        updateScreenMaterial()
         syncCurvedGamepadSession()
         if inputMode == .controller, controllerSupport != nil {
             // activateGamepadCapture already restores handlers — no separate call needed
@@ -4827,20 +4833,6 @@ struct _CurvedDisplayStreamView: View {
         }
     }
     
-    private func rebindScreenMaterial() {
-        if videoMode == .sideBySide3D {
-            if var mat = surfaceMaterial {
-                try? mat.setParameter(name: "texture", value: .textureResource(self.texture))
-                surfaceMaterial = mat
-                screen.model?.materials = [mat]
-            } else {
-                screen.model?.materials = [UnlitMaterial(texture: texture)]
-            }
-        } else {
-            screen.model?.materials = [UnlitMaterial(texture: self.texture)]
-        }
-    }
-
     private func showDimPresetOverlay() {
         presetOverlayText = dimButtonTitle
         presetOverlayIcon = dimButtonIcon
@@ -4965,7 +4957,7 @@ struct _CurvedDisplayStreamView: View {
             params.mode = hdrParams.mode
         }
         params.pqExposure = hdrPanelSettings.pqExposure
-        params.hdrGradeFlags = hdrPanelSettings.referenceHDR ? 1 : 0
+        params.hdrGradeFlags = curvedHDRGradeFlags
         safeHDRSettings.value = params
         
         // HDR params are applied via hdrSettingsProvider on every frame - no IDR needed
@@ -4982,7 +4974,7 @@ struct _CurvedDisplayStreamView: View {
             brightness: 0.0,
             pqExposure: hdrPanelSettings.pqExposure,
             mode: hdrParams.mode,
-            hdrGradeFlags: hdrPanelSettings.referenceHDR ? 1 : 0
+            hdrGradeFlags: curvedHDRGradeFlags
         )
         if viewModel.streamSettings.enableHdr {
             let hrBoost = hdrHeadroomBoost()
@@ -5006,25 +4998,35 @@ struct _CurvedDisplayStreamView: View {
             params.saturation = hdrPanelSettings.saturation
             params.pqExposure = hdrPanelSettings.pqExposure
             params.brightness = 0.0
-            params.hdrGradeFlags = hdrPanelSettings.referenceHDR ? 1 : 0
+            params.hdrGradeFlags = curvedHDRGradeFlags
             safeHDRSettings.value = params
         }
     }
     
+    private var curvedHDRGradeFlags: UInt32 {
+        guard viewModel.streamSettings.enableHdr, hdrPanelSettings.referenceHDR else { return 0 }
+        return videoMode == .standard2D ? HDRParams.reference | HDRParams.linearEDR : HDRParams.reference
+    }
+
+    private func videoMaterial() -> UnlitMaterial {
+        guard curvedHDRGradeFlags & HDRParams.linearEDR != 0 else {
+            return UnlitMaterial(texture: texture)
+        }
+        var material = UnlitMaterial(applyPostProcessToneMap: false)
+        material.color = .init(texture: .init(texture))
+        return material
+    }
+
     private func updateScreenMaterial() {
-        if videoMode == .sideBySide3D {
-            if var mat = surfaceMaterial {
-                try? mat.setParameter(name: "texture", value: .textureResource(self.texture))
-                surfaceMaterial = mat
-                screen.model?.materials = [mat]
-            } else {
-                screen.model?.materials = [UnlitMaterial(texture: texture)]
-            }
+        if videoMode == .sideBySide3D, var mat = surfaceMaterial {
+            try? mat.setParameter(name: "texture", value: .textureResource(texture))
+            surfaceMaterial = mat
+            screen.model?.materials = [mat]
         } else {
-            screen.model?.materials = [UnlitMaterial(texture: self.texture)]
+            screen.model?.materials = [videoMaterial()]
         }
     }
-    
+
     private func setupMaterial() async {
         if surfaceMaterial == nil {
             do {
@@ -5127,11 +5129,7 @@ struct _CurvedDisplayStreamView: View {
             mesh = .generatePlane(width: CURVED_MAX_WIDTH_METERS, height: CURVED_MAX_WIDTH_METERS * screenAspect)
         }
         
-        if videoMode == .standard2D {
-            screen = ModelEntity(mesh: mesh, materials: [UnlitMaterial(texture: texture)])
-        } else {
-            screen = ModelEntity(mesh: mesh, materials: [UnlitMaterial(texture: texture)])
-        }
+        screen = ModelEntity(mesh: mesh, materials: [videoMaterial()])
 
         // Generate curved collision mesh that matches visual geometry
         let collisionMesh: MeshResource
@@ -5934,7 +5932,7 @@ struct _CurvedDisplayStreamView: View {
 
                                     self.postFirstFrameRebindTimer?.invalidate()
                                     self.postFirstFrameRebindTimer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: false) { _ in
-                                        self.rebindScreenMaterial()
+                                        self.updateScreenMaterial()
                                     }
 
                                     self.controllerSupport?.connectionEstablished()
@@ -6014,7 +6012,7 @@ struct _CurvedDisplayStreamView: View {
         ) {
             self.texture = newTexture
             self.isHDRTexture = desiredHDR
-            rebindScreenMaterial()
+            updateScreenMaterial()
         }
     }
     

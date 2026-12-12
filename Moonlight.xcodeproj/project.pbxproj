@@ -52,6 +52,7 @@
 		B1AC7CF12D4E011B0013B9A3 /* HDRParsingUtils.m in Sources */ = {isa = PBXBuildFile; fileRef = B1AC7CEE2D4E011A0013B9A3 /* HDRParsingUtils.m */; };
 		B1EDB1352D4D95A700EB1839 /* StreamControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1EDB1332D4D95A700EB1839 /* StreamControls.swift */; };
 		B1EDB1362D4D95A700EB1839 /* DrawableVideoDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1EDB1302D4D95A700EB1839 /* DrawableVideoDecoder.swift */; };
+		1E43631EB64843D5986C16EE /* VideoColor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31F4D6BA82E04F1BA2F08494 /* VideoColor.swift */; };
 		B1EDB1372D4D95A700EB1839 /* UIKitStreamView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1EDB1342D4D95A700EB1839 /* UIKitStreamView.swift */; };
 		B1EDB1382D4D95A700EB1839 /* RealityKitStreamView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1EDB1322D4D95A700EB1839 /* RealityKitStreamView.swift */; };
 		B1EDB1392D4D95A700EB1839 /* ObservableConnectionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1EDB1312D4D95A700EB1839 /* ObservableConnectionManager.swift */; };
@@ -423,6 +424,7 @@
 		B1AC7CED2D4E00980013B9A3 /* HDRParsingUtils.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = HDRParsingUtils.h; sourceTree = "<group>"; };
 		B1AC7CEE2D4E011A0013B9A3 /* HDRParsingUtils.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = HDRParsingUtils.m; sourceTree = "<group>"; };
 		B1EDB1302D4D95A700EB1839 /* DrawableVideoDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrawableVideoDecoder.swift; sourceTree = "<group>"; };
+		31F4D6BA82E04F1BA2F08494 /* VideoColor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoColor.swift; sourceTree = "<group>"; };
 		B1EDB1312D4D95A700EB1839 /* ObservableConnectionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ObservableConnectionManager.swift; sourceTree = "<group>"; };
 		B1EDB1322D4D95A700EB1839 /* RealityKitStreamView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RealityKitStreamView.swift; sourceTree = "<group>"; };
 		B1EDB1332D4D95A700EB1839 /* StreamControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamControls.swift; sourceTree = "<group>"; };
@@ -946,6 +948,7 @@
 				E77582EA2D5550D200948545 /* AudioHelpers.swift */,
 				E77582CE2D54020300948545 /* CVMetalHelpers.swift */,
 				B1EDB1302D4D95A700EB1839 /* DrawableVideoDecoder.swift */,
+				31F4D6BA82E04F1BA2F08494 /* VideoColor.swift */,
 				B1EDB1312D4D95A700EB1839 /* ObservableConnectionManager.swift */,
 				B1EDB1322D4D95A700EB1839 /* RealityKitStreamView.swift */,
 				B1EDB1332D4D95A700EB1839 /* StreamControls.swift */,
@@ -1650,6 +1653,7 @@
 				F7A119172B5DDF73001E8686 /* WakeOnLanManager.m in Sources */,
 				B1EDB1352D4D95A700EB1839 /* StreamControls.swift in Sources */,
 				B1EDB1362D4D95A700EB1839 /* DrawableVideoDecoder.swift in Sources */,
+				1E43631EB64843D5986C16EE /* VideoColor.swift in Sources */,
 				3E86FC1D2D4FFDF20016BB8E /* UpdatesView.swift in Sources */,
 				B1EDB1372D4D95A700EB1839 /* UIKitStreamView.swift in Sources */,
 				B1EDB1382D4D95A700EB1839 /* RealityKitStreamView.swift in Sources */,
