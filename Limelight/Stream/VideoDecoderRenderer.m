@@ -10,6 +10,9 @@
 #import "StreamView.h"
 #import "NSData+Conversion.h"
 
+#if TARGET_OS_VISION
+#import "Moonlight-Swift.h"
+#else
 #include <libavcodec/avcodec.h>
 #include <libavcodec/cbs.h>
 #include <libavcodec/cbs_av1.h>
@@ -19,6 +22,7 @@
 // Private libavformat API for writing the AV1 Codec Configuration Box
 extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
                               int write_seq_header);
+#endif
 
 @implementation VideoDecoderRenderer {
     StreamView* _view;
@@ -204,6 +208,15 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     }
 }
 
+#if TARGET_OS_VISION
+- (CMVideoFormatDescriptionRef)createAV1FormatDescriptionForIDRFrame:(NSData*)frameData {
+    CMVideoFormatDescriptionRef desc = [MoonlightAV1Parser formatForFrame:frameData
+                                                         masteringDisplay:masteringDisplayColorVolume
+                                                            contentLight:contentLightLevelInfo];
+    // The renderer owns the description until the next IDR.
+    return desc ? (CMVideoFormatDescriptionRef)CFRetain(desc) : NULL;
+}
+#else
 - (NSData*)getAv1CodecConfigurationBox:(NSData*)frameData  {
     AVIOContext* ioctx = NULL;
     int err;
@@ -422,6 +435,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     ff_cbs_close(&cbsCtx);
     return formatDesc;
 }
+#endif
 
 // This function must free data for bufferType == BUFFER_TYPE_PICDATA
 - (int)submitDecodeBuffer:(unsigned char *)data length:(int)length bufferType:(int)bufferType decodeUnit:(PDECODE_UNIT)du

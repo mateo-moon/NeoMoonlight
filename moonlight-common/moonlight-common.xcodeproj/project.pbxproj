@@ -692,7 +692,7 @@
 				OTHER_LDFLAGS = "-ld64";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
-				SUPPORTED_PLATFORMS = "iphonesimulator iphoneos";
+				SUPPORTED_PLATFORMS = "iphonesimulator iphoneos xros xrsimulator";
 			};
 			name = Debug;
 		};
@@ -712,7 +712,7 @@
 				OTHER_LDFLAGS = "-ld64";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
-				SUPPORTED_PLATFORMS = "iphonesimulator iphoneos";
+				SUPPORTED_PLATFORMS = "iphonesimulator iphoneos xros xrsimulator";
 			};
 			name = Release;
 		};

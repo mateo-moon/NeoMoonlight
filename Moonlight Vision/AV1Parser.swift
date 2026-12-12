@@ -101,6 +101,25 @@ let MC_ICTCP = 14
 
 // MARK: - Public API
 
+/// Use the visionOS parser for UIKit too. The bundled FFmpeg libraries target iOS.
+@objc final class MoonlightAV1Parser: NSObject {
+    @objc(formatForFrame:masteringDisplay:contentLight:)
+    static func format(for frame: Data, masteringDisplay: Data?, contentLight: Data?) -> CMFormatDescription? {
+        do {
+            return try frame.withUnsafeBytes { bytes in
+                try CMVideoFormatDescriptionCreateFromAV1SequenceHeaderOBUWithAV1C(
+                    UnsafeMutableBufferPointer(mutating: bytes.bindMemory(to: UInt8.self)),
+                    masteringDisplayColorVolume: masteringDisplay,
+                    contentLightLevelInfo: contentLight
+                )
+            }
+        } catch {
+            print("AV1 format description creation failed: \(error)")
+            return nil
+        }
+    }
+}
+
 /// Create a CMVideo/CMFormatDescription for AV1 from concatenated OBUs,
 /// building and attaching an `av1C` payload into the SampleDescriptionExtensionAtoms.
 /// Optional `masteringDisplayColorVolume` / `contentLightLevelInfo` are ST 2086 / CLL payloads from Sunshine
