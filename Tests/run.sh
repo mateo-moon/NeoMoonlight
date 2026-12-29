@@ -13,6 +13,17 @@ xcrun swiftc -target "$(uname -m)-apple-macos15.0" "Moonlight Vision/VideoColor.
     Tests/HDRComparisonTests.swift Tests/AppleVideoGlowTests.swift -o "$work/hdr-comparison"
 "$work/hdr-comparison"
 
+xcrun swiftc -target "$(uname -m)-apple-macos15.0" "Moonlight Vision/VideoPipeline.swift" \
+    "Moonlight Vision/VideoColor.swift" "Moonlight Vision/AV1Parser.swift" \
+    Tests/VideoPipelineTests.swift -o "$work/video-pipeline"
+"$work/video-pipeline"
+
+# Compile the production formatters without linking the UIKit application.
+sed -n '/^- (NSString\*) getStatsOverlayText/,$p' Limelight/Stream/StreamManager.m > "$work/StreamStats.inc"
+xcrun clang -fobjc-arc -framework Foundation -I"$work" -ILimelight/Stream \
+    -Imoonlight-common/moonlight-common-c/src Tests/StreamStatsTests.m -o "$work/video-stats"
+"$work/video-stats"
+
 # Use the test doubles declared in HostStateTests.m instead of importing UIKit.
 touch "$work/Moonlight-Swift.h" "$work/DataManager.h" "$work/Utils.h"
 xcrun clang -fobjc-arc -framework Foundation -I"$work" -ILimelight/Network \

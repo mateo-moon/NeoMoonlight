@@ -15,6 +15,7 @@
 typedef struct {
     CFTimeInterval startTime;
     CFTimeInterval endTime;
+    int width, height, frameRate;
     int totalFrames;
     int receivedFrames;
     int networkDroppedFrames;

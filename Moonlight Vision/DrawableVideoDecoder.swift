@@ -80,28 +80,33 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
     private var framePacing: Bool = false
 
     /// Store parameter set data for H.264 / HEVC
-    private var parameterSetBuffers: [[UInt8]] = []
+    private var parameterSetBuffers: [NSData] = []
 
     // HDR mode notifications, keyframes and decoded frames arrive on different queues.
     private let formatLock = NSLock()
     private var hdrTags = HDRStreamTags()
-    private var currentFormat: CMVideoFormatDescription?
-    private var formatDesc: CMVideoFormatDescription? {
-        get { formatLock.withLock { currentFormat } }
-        set { formatLock.withLock { currentFormat = newValue } }
-    }
+    private let input = VideoFramePump()
+    private let videoSession = VideoDecodeSession()
+    private let progressLock = NSLock()
+    private var progress = VideoProgress()
+    private var metrics = VideoMeasurements()
+    private var stallWatchdogSource: DispatchSourceTimer?
+    private let guestStream: Bool
+    private let onFirstOutput: (@MainActor (DrawableVideoDecoder) -> Void)?
+    private let outputLock = NSLock()
+    private let resourceLock = NSLock()
+    private var metalReady = false
+    @MainActor private var configured = false
+
+    var resolution: (Int, Int) { (videoWidth, videoHeight) }
 
     /// Display link for pacing decode submissions
     private var displayLink: CADisplayLink?
 
-    private let texture: TextureResource
     private var outTexture: MTLTexture?
     private var region = MTLRegionMake2D(0, 0, 1000, 1000)
     var textureCache: CVMetalTextureCache?
     var drawableQueue: TextureResource.DrawableQueue?
-
-    var session: VTDecompressionSession?
-    var decoderCallback: VTDecompressionOutputCallbackRecord
 
     // Limits GPU command buffer depth to 3 in-flight frames.
     // Prevents memory pressure and watchdog kills when the decoder runs faster than the GPU.
@@ -139,13 +144,6 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
 
     private var loggedMetalFormat = false
 
-    private var lastPresentTime: CFAbsoluteTime = 0
-    private var lastStallRecoveryTime: CFAbsoluteTime = 0
-    private var stallWatchdogSource: DispatchSourceTimer?
-    private let stallPresentThreshold: CFAbsoluteTime = 0.45
-    private let stallRecoveryCooldown: CFAbsoluteTime = 2.0
-    private let presentTimeLock = NSLock()
-
     private static let ambientEngine: AmbientLightEngine? = AmbientLightEngine()
 
     // Flag to control whether we spawn the ambient analysis task (zone colors for dome modes)
@@ -161,7 +159,7 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
     // MARK: - Initialization
 
     init(
-        texture: TextureResource,
+        texture _: TextureResource,
         callbacks: ConnectionCallbacks,
         aspectRatio: Float,
         useFramePacing: Bool,
@@ -169,6 +167,8 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         hdrVideoRoute: HDRVideoRoute? = nil,
         hdrSettingsProvider: (() -> HDRParams)? = nil,
         enhancementsProvider: (() -> (Float, Float, Float))? = nil,
+        guestStream: Bool = false,
+        onFirstOutput: (@MainActor (DrawableVideoDecoder) -> Void)? = nil,
         callbackToRender: @MainActor @escaping (TextureResource.DrawableQueue, TextureResource.DrawableQueue?, (Int, Int)?) -> Void
     ) {
         metalFormat = enableHDR ? .rgba16Float : .bgra8Unorm_srgb
@@ -178,7 +178,6 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
             kCVPixelFormatType_64RGBAHalf :
             kCVPixelFormatType_Lossless_32BGRA
 
-        self.texture = texture
         self.callbacks = callbacks
         streamAspectRatio = aspectRatio
         framePacing = useFramePacing
@@ -188,47 +187,51 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         self.enhancementsProvider = enhancementsProvider
         self.callbackToRender = callbackToRender
 
-        decoderCallback = VTDecompressionOutputCallbackRecord()
-        decoderCallback.decompressionOutputCallback = { decompressionOutputRefCon, sourceFrameRefCon, status, infoFlags, imageBuffer, presentationTimeStamp, presentationDuration in
-            let mySelf = Unmanaged<DrawableVideoDecoder>.fromOpaque(decompressionOutputRefCon!).takeUnretainedValue()
-            mySelf.decompressionOutputCallback(
-                decompressionOutputRefCon: decompressionOutputRefCon,
-                sourceFrameRefCon: sourceFrameRefCon,
-                status: status,
-                infoFlags: infoFlags,
-                imageBuffer: imageBuffer,
-                presentationTimeStamp: presentationTimeStamp,
-                presentationDuration: presentationDuration
-            )
-        }
-
+        self.guestStream = guestStream
+        self.onFirstOutput = onFirstOutput
         super.init()
-        decoderCallback.decompressionOutputRefCon = Unmanaged.passUnretained(self).toOpaque()
     }
 
-    func decompressionOutputCallback(
-        decompressionOutputRefCon _: UnsafeMutableRawPointer?,
-        sourceFrameRefCon _: UnsafeMutableRawPointer?,
-        status _: OSStatus,
-        infoFlags _: VTDecodeInfoFlags,
-        imageBuffer: CVImageBuffer?,
-        presentationTimeStamp: CMTime,
-        presentationDuration _: CMTime?
-    ) {
-        guard let imageBuffer = imageBuffer else { return }
+    private func decoded(status: OSStatus, flags: VTDecodeInfoFlags, image: CVImageBuffer?,
+                         time: CMTime, format: CMFormatDescription, started: TimeInterval) {
+        guard input.active else { return }
+        let now = CACurrentMediaTime()
+        guard status == noErr else {
+            progressLock.withLock {
+                metrics.errors += 1
+                progress.failed()
+            }
+            return
+        }
+        guard let image, !flags.contains(.frameDropped) else {
+            progressLock.withLock { metrics.empty += 1 }
+            return
+        }
+        progressLock.withLock {
+            progress.decoded()
+            metrics.decoded += 1
+            metrics.decode.append((now - started) * 1000)
+        }
 
-        // Back-pressure: drop the frame silently if 3 frames are already queued on the GPU.
-        if inflightSemaphore.wait(timeout: .now()) != .success { return }
-
+        // Do not block VideoToolbox callbacks or race the Metal pipeline cache.
+        guard outputLock.try() else {
+            progressLock.withLock { metrics.busy += 1 }
+            return
+        }
+        defer { outputLock.unlock() }
+        guard inflightSemaphore.wait(timeout: .now()) == .success else {
+            progressLock.withLock { metrics.backpressure += 1 }
+            return
+        }
         autoreleasepool {
-            renderFrame(imageBuffer: imageBuffer, time: presentationTimeStamp)
+            renderFrame(imageBuffer: image, time: time, formatDesc: format, decodedAt: now)
         }
     }
 
-    private func renderFrame(imageBuffer source: CVImageBuffer, time: CMTime) {
+    private func renderFrame(imageBuffer source: CVImageBuffer, time: CMTime,
+                             formatDesc: CMFormatDescription, decodedAt: TimeInterval) {
         var hdrMetadata = SS_HDR_METADATA()
         if hdrEnabled { _ = LiGetHdrMetadata(&hdrMetadata) }
-        let formatDesc = self.formatDesc
         let liveTenBit = pixelFormatIs10Bit(CVPixelBufferGetPixelFormatType(source))
         let liveColor = resolveVideoColor(source, format: formatDesc, hdr10Bit: hdrEnabled && liveTenBit)
         let selection = hdrVideoRoute?.receive(HDRStreamSignal(
@@ -238,21 +241,41 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         let imageBuffer = selection?.chart ?? source
         // The local chart is already tagged. Never inherit the game's HDR metadata on it.
         let usingChart = selection?.chart != nil
-        if let selection, let video = selection.video {
+        let apple = selection?.video
+        progressLock.withLock {
+            metrics.renderer = apple == nil ? "Neo" : "Apple Video"
+            if metrics.pixelFormat == "–" {
+                let code = CVPixelBufferGetPixelFormatType(source)
+                metrics.pixelFormat = code == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                    ? "P010" : String(format: "%08X", code)
+            }
+        }
+        if let video = apple {
             defer { inflightSemaphore.signal() }
-            if video.enqueue(imageBuffer, source: usingChart ? nil : formatDesc, time: time) {
-                noteFramePresented()
-                if !usingChart {
+            switch video.submit(imageBuffer, source: usingChart ? nil : formatDesc, time: time) {
+            case .accepted:
+                noteOutput(decodedAt: decodedAt)
+                if !usingChart, let selection {
                     selection.glow?.offer(source, color: liveColor, scale: selection.glowScale)
                 }
+            case .busy: progressLock.withLock { metrics.busy += 1 }
+            case .backpressure: progressLock.withLock { metrics.backpressure += 1 }
+            case .failed: progressLock.withLock { metrics.failedOutput += 1 }
             }
             return
         }
 
+        guard resourceLock.withLock({ metalReady }) else {
+            inflightSemaphore.signal()
+            progressLock.withLock { metrics.backpressure += 1 }
+            DispatchQueue.main.async { [weak self] in self?.prepareMetalIfNeeded() }
+            return
+        }
         guard
             let commandBuffer = commandQueue?.makeCommandBuffer(),
             let textureCache  = textureCache
         else {
+            progressLock.withLock { metrics.failedOutput += 1 }
             inflightSemaphore.signal()
             return
         }
@@ -295,8 +318,7 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
             loggedMetalFormat = true
             let fmtStr = CVMetalHelpers.coreVideoPixelFormatToStr[pf] ?? "\(pf)"
             let tfDesc: String = {
-                guard let fd = formatDesc,
-                      let tfAny = CMFormatDescriptionGetExtension(fd, extensionKey: kCMFormatDescriptionExtension_TransferFunction)
+                guard let tfAny = CMFormatDescriptionGetExtension(formatDesc, extensionKey: kCMFormatDescriptionExtension_TransferFunction)
                 else { return "-" }
                 if let s = tfAny as? String { return s }
                 if CFGetTypeID(tfAny) == CFStringGetTypeID() { return (tfAny as! CFString) as String }
@@ -307,6 +329,7 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         }
 
         guard let drawable = try? drawableQueue?.nextDrawable() else {
+            progressLock.withLock { metrics.backpressure += 1 }
             commandBuffer.commit()
             return
         }
@@ -325,6 +348,7 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
                 lastCopyFragment = fragment
                 guard copyPipelineStateYUV != nil else {
                     print("DrawableVideoDecoder: Failed to build YUV pipeline")
+                    progressLock.withLock { metrics.failedOutput += 1 }
                     commandBuffer.commit()
                     return
                 }
@@ -335,6 +359,7 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
                 lastCopyFragment = fragment
                 guard copyPipelineState != nil else {
                     print("DrawableVideoDecoder: Failed to build single-plane pipeline")
+                    progressLock.withLock { metrics.failedOutput += 1 }
                     commandBuffer.commit()
                     return
                 }
@@ -347,6 +372,7 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         renderPassDescriptor.colorAttachments[0].storeAction = .store
 
         guard let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+            progressLock.withLock { metrics.failedOutput += 1 }
             commandBuffer.commit()
             return
         }
@@ -365,6 +391,7 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
                   let yTex   = yRef.flatMap(CVMetalTextureGetTexture),
                   let uvTex  = cbcrRef.flatMap(CVMetalTextureGetTexture) else {
                 renderEncoder.endEncoding()
+                progressLock.withLock { metrics.failedOutput += 1 }
                 commandBuffer.commit()
                 return
             }
@@ -379,6 +406,7 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
             let result = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, textureCache, imageBuffer, nil, srcFmt, w, h, 0, &imgRef)
             guard result == 0, let srcTex = imgRef.flatMap(CVMetalTextureGetTexture) else {
                 renderEncoder.endEncoding()
+                progressLock.withLock { metrics.failedOutput += 1 }
                 commandBuffer.commit()
                 return
             }
@@ -626,9 +654,14 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
 
         let outTextureForAmbient = drawable.texture
 
-        commandBuffer.addCompletedHandler { [weak self] _ in
+        commandBuffer.addCompletedHandler { [weak self] buffer in
+            guard let self, self.input.active else { return }
+            guard buffer.status == .completed else {
+                self.progressLock.withLock { self.metrics.failedOutput += 1 }
+                return
+            }
             drawable.present()
-            self?.noteFramePresented()
+            self.noteOutput(decodedAt: decodedAt)
         }
         commandBuffer.commit()
 
@@ -698,60 +731,62 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         }
     }
 
-    func setupLowLevelTexture() {
-        DispatchQueue.main.sync {
-            if videoWidth == 0 || videoHeight == 0 {
-                print("Tried to set up client texture without defined dimensions (\(videoWidth), \(videoHeight)) - skipping")
-                return
+    /// Apple Video needs no drawables. Material switches and automatic
+    /// fallback both prepare the full-resolution Metal path on the main actor.
+    @MainActor func prepareMetalIfNeeded() {
+        guard configured, input.active, hdrVideoRoute?.output == nil,
+              drawableQueue == nil, videoWidth > 0, videoHeight > 0 else { return }
+        let primary: TextureResource.DrawableQueue? = {
+            let descriptor = TextureResource.DrawableQueue.Descriptor(
+                pixelFormat: metalFormat,
+                width: Int(videoWidth),
+                height: Int(videoHeight),
+                usage: [.renderTarget, .shaderRead],
+                // FIX: Must allocate mipmaps for them to be generated later
+                mipmapsMode: .allocateAll
+            )
+            do {
+                let queue = try TextureResource.DrawableQueue(descriptor)
+                queue.allowsNextDrawableTimeout = true
+                return queue
+            } catch {
+                print("Could not create DrawableQueue: \(error)")
+                return nil
             }
+        }()
 
-            self.drawableQueue = {
-                let descriptor = TextureResource.DrawableQueue.Descriptor(
-                    pixelFormat: metalFormat,
-                    width: Int(videoWidth),
-                    height: Int(videoHeight),
-                    usage: [.renderTarget, .shaderRead],
-                    // FIX: Must allocate mipmaps for them to be generated later
-                    mipmapsMode: .allocateAll
-                )
-                do {
-                    let queue = try TextureResource.DrawableQueue(descriptor)
-                    queue.allowsNextDrawableTimeout = true
-                    return queue
-                } catch {
-                    fatalError("Could not create DrawableQueue: \(error)")
-                }
-            }()
+        guard let primary else { return }
+        drawableQueue = primary
 
-            // ChromaHalo: downsampled queue (see `ChromaHaloDownsample.mipShift`)
-            self.chromaHaloQueue = {
-                let mipShift = ChromaHaloDownsample.mipShift
-                let cw = max(1, videoWidth  >> mipShift)
-                let ch = max(1, videoHeight >> mipShift)
-                let descriptor = TextureResource.DrawableQueue.Descriptor(
-                    pixelFormat: metalFormat,
-                    width: cw,
-                    height: ch,
-                    usage: [.renderTarget, .shaderWrite, .shaderRead],
-                    mipmapsMode: .none
-                )
-                do {
-                    let q = try TextureResource.DrawableQueue(descriptor)
-                    q.allowsNextDrawableTimeout = true
-                    return q
-                } catch {
-                    print("DrawableVideoDecoder: Could not create ChromaHalo queue: \(error)")
-                    return nil
-                }
-            }()
+        // ChromaHalo: downsampled queue (see `ChromaHaloDownsample.mipShift`)
+        self.chromaHaloQueue = {
+            let mipShift = ChromaHaloDownsample.mipShift
+            let cw = max(1, videoWidth  >> mipShift)
+            let ch = max(1, videoHeight >> mipShift)
+            let descriptor = TextureResource.DrawableQueue.Descriptor(
+                pixelFormat: metalFormat,
+                width: cw,
+                height: ch,
+                usage: [.renderTarget, .shaderWrite, .shaderRead],
+                mipmapsMode: .none
+            )
+            do {
+                let q = try TextureResource.DrawableQueue(descriptor)
+                q.allowsNextDrawableTimeout = true
+                return q
+            } catch {
+                print("DrawableVideoDecoder: Could not create ChromaHalo queue: \(error)")
+                return nil
+            }
+        }()
 
-            self.chromaHaloScratchA = nil
-            self.chromaHaloScratchB = nil
+        self.chromaHaloScratchA = nil
+        self.chromaHaloScratchB = nil
 
-            region = MTLRegionMake2D(0, 0, videoWidth, videoHeight)
+        region = MTLRegionMake2D(0, 0, videoWidth, videoHeight)
 
-            self.callbackToRender(self.drawableQueue!, self.chromaHaloQueue, (videoWidth, videoHeight))
-        }
+        callbackToRender(primary, chromaHaloQueue, resolution)
+        resourceLock.withLock { metalReady = true }
     }
 
     /// Basic setup for the decoder
@@ -793,150 +828,131 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
             print("Creating texture cache failed \(res)")
         }
 
-        setupLowLevelTexture()
-    }
-
-    private func noteFramePresented() {
-        // Both Apple Video and Metal arm the watchdog on their first frame.
-        let isFirst = presentTimeLock.withLock {
-            let first = lastPresentTime == 0
-            lastPresentTime = CFAbsoluteTimeGetCurrent()
-            return first
-        }
-        if isFirst {
-            DispatchQueue.main.async { self.callbacks.videoContentShown() }
+        DispatchQueue.main.sync {
+            self.configured = true
+            self.prepareMetalIfNeeded()
         }
     }
 
-    private func startStallWatchdog() {
-        stopStallWatchdog()
-
-        let queue = DispatchQueue(label: "com.neomoonlight.video-stall-watchdog", qos: .utility)
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 0.5, repeating: 0.25)
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.presentTimeLock.lock()
-            let lastPresent = self.lastPresentTime
-            let lastRecovery = self.lastStallRecoveryTime
-            self.presentTimeLock.unlock()
-
-            guard lastPresent > 0 else { return }
-
-            let now = CFAbsoluteTimeGetCurrent()
-            let elapsed = now - lastPresent
-            guard elapsed > self.stallPresentThreshold else { return }
-            guard LiGetPendingVideoFrames() > 0 else { return }
-            guard now - lastRecovery > self.stallRecoveryCooldown else { return }
-
-            self.presentTimeLock.lock()
-            self.lastStallRecoveryTime = now
-            self.presentTimeLock.unlock()
-
-            let pending = LiGetPendingVideoFrames()
-            print("[DrawableVideoDecoder] Video stall detected (\(String(format: "%.2f", elapsed))s, pending=\(pending)) — requesting IDR")
-            LiRequestIdrFrame()
+    private func noteOutput(decodedAt: TimeInterval) {
+        let first = progressLock.withLock {
+            metrics.accepted += 1
+            metrics.handoff.append((CACurrentMediaTime() - decodedAt) * 1000)
+            return progress.accepted()
         }
-        timer.resume()
+        guard first else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.input.active else { return }
+            self.onFirstOutput?(self)
+            self.callbacks.videoContentShown()
+        }
+    }
+
+    @objc func performanceSummary() -> String {
+        let now = ProcessInfo.processInfo.systemUptime
+        let stats = progressLock.withLock { metrics.sample(at: now) }
+        return stats.summary(at: now, rendererDrops: hdrVideoRoute?.output?.sampleDrops())
+    }
+
+    private func recoverIfNeeded(startedAt: TimeInterval? = nil) {
+        guard input.active else { return }
+        let now = CACurrentMediaTime()
+        let request = progressLock.withLock {
+            let startup = startedAt.map { progress.requestStartup(after: now - $0, guest: guestStream) } ?? false
+            guard startup || progress.requestRecovery(at: now) else { return false }
+            metrics.recoveries += 1
+            return true
+        }
+        guard request else { return }
+        LiRequestIdrFrame()
+    }
+
+    func start() {
+        let timer = DispatchSource.makeTimerSource(queue: input.queue)
+        timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
+        let startedAt = CACurrentMediaTime()
+        timer.setEventHandler { [weak self] in self?.recoverIfNeeded(startedAt: startedAt) }
         stallWatchdogSource = timer
+        timer.resume()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.input.active else { return }
+            let link = CADisplayLink(target: self, selector: #selector(self.displayLinkCallback(_:)))
+            let fps = Float(self.frameRate)
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: fps, maximum: fps, preferred: fps)
+            self.displayLink = link
+            link.add(to: .main, forMode: .common)
+        }
     }
 
-    private func stopStallWatchdog() {
+    func stop() {
         stallWatchdogSource?.cancel()
         stallWatchdogSource = nil
-    }
-
-    /// Start the rendering loop (via CADisplayLink)
-    func start() {
-        print("DrawableVideoDecoder: start() display link")
-        startStallWatchdog()
-        displayLink = CADisplayLink(target: self, selector: #selector(displayLinkCallback(_:)))
-        if #available(iOS 15.0, tvOS 15.0, *) {
-            displayLink?.preferredFrameRateRange = CAFrameRateRange(
-                minimum: Float(frameRate),
-                maximum: Float(frameRate),
-                preferred: Float(frameRate)
-            )
-        } else {
-            displayLink?.preferredFramesPerSecond = Int(frameRate)
+        // DrStop runs before the native decode queue is destroyed. Drain
+        // polling and VT callbacks before dropping their buffers.
+        input.stop {
+            videoSession.close()
+            parameterSetBuffers.removeAll()
+            formatLock.withLock { hdrTags = HDRStreamTags() }
+            textureCache = nil
+            copyPipelineState = nil
+            copyPipelineStateYUV = nil
+            copyPipelineFormat = nil
+            chromaHaloRimPipelineState = nil
+            chromaHaloBlurHPipelineState = nil
+            chromaHaloBlurVPipelineState = nil
+            chromaHaloScratchA = nil
+            chromaHaloScratchB = nil
+            prevChromaHaloTexture = nil
         }
-
-        displayLink?.add(to: .main, forMode: .default)
-    }
-
-    /// Stop the rendering loop
-    func stop() {
-        print("DrawableVideoDecoder: stop()")
-        stopStallWatchdog()
-        displayLink?.invalidate()
-        displayLink = nil
-        presentTimeLock.lock()
-        lastPresentTime = 0
-        lastStallRecoveryTime = 0
-        presentTimeLock.unlock()
-        
-        // Invalidate VTDecompressionSession
-        if let session = session {
-            VTDecompressionSessionInvalidate(session)
-            self.session = nil
+        DispatchQueue.main.async { [self] in
+            displayLink?.invalidate()
+            displayLink = nil
+            configured = false
+            drawableQueue = nil
+            chromaHaloQueue = nil
         }
-        
-        // Clear all decoder state
-        formatDesc = nil
-        parameterSetBuffers.removeAll()
-        formatLock.withLock { hdrTags = HDRStreamTags() }
-        
-        // Clear texture cache
-        textureCache = nil
-        copyPipelineState = nil
-        copyPipelineFormat = nil
-        chromaHaloRimPipelineState = nil
-        chromaHaloBlurHPipelineState = nil
-        chromaHaloBlurVPipelineState = nil
-        chromaHaloScratchA = nil
-        chromaHaloScratchB = nil
-        prevChromaHaloTexture = nil
-
-        print("DrawableVideoDecoder: Stopped and cleaned up all state")
     }
-
-    // MARK: - Rendering Loop
 
     @objc private func displayLinkCallback(_ sender: CADisplayLink) {
+        let duration = sender.targetTimestamp - sender.timestamp
+        let refreshHz = duration > 0 ? 1.0 / duration : 0
+        input.tick { [weak self] in self?.pollVideo(refreshHz: refreshHz) }
+    }
+
+    private func pollVideo(refreshHz: Double) {
         var handle: VIDEO_FRAME_HANDLE?
         var du: PDECODE_UNIT?
-
-        while LiPollNextVideoFrame(&handle, &du) {
-            // Once I a new frame from the network/stream, submit it
-            guard let handle = handle, let du = du else {
-                continue
-            }
-
-            // (Implementation detail) DrSubmitDecodeUnit is presumably your custom decode function
-            let result = DrSubmitDecodeUnit(du)
+        // Limit this tick to the existing backlog. Never skip a compressed
+        // reference frame or let continuous input starve teardown.
+        let pending = LiGetPendingVideoFrames()
+        guard pending > 0 else { return }
+        for _ in 0..<pending {
+            guard input.active, LiPollNextVideoFrame(&handle, &du),
+                  let handle, let du else { break }
+            let result = autoreleasepool { DrSubmitDecodeUnit(du) }
             LiCompleteVideoFrame(handle, result)
-
-            // Frame pacing logic
-            if framePacing {
-                let displayRefreshRate = 1.0 / (sender.targetTimestamp - sender.timestamp)
-                if displayRefreshRate >= Double(frameRate) * 0.9 {
-                    // Keep one pending frame to smooth out network jitter
-                    if LiGetPendingVideoFrames() == 1 {
-                        break
-                    }
-                }
-            }
+            if framePacing && VideoFramePump.shouldHoldFrame(
+                pacing: framePacing, refreshHz: refreshHz, streamFPS: frameRate,
+                pending: LiGetPendingVideoFrames()) { break }
         }
     }
 
     // MARK: - Decoding & Sample Buffer Handling
 
-    /**
-     *  Replaces the old `AVSampleBufferDisplayLayer` usage.
-     *  Instead of enqueuing to a display layer, we create a `CMSampleBuffer`
-     *  and forward it to your own rendering path (e.g., a Metal texture queue).
-     */
-    @discardableResult
+    /// Synchronous errors can request a refresh through LiCompleteVideoFrame.
+    /// Callback errors use the same cooldown from the input queue watchdog.
+    private func submissionFailed() -> Int32 {
+        progressLock.withLock {
+            metrics.errors += 1
+            progress.failed()
+            if progress.requestRecovery(at: CACurrentMediaTime()) {
+                metrics.recoveries += 1
+                return DR_NEED_IDR
+            }
+            return DR_OK
+        }
+    }
+
     @objc(submitDecodeBuffer:length:bufferType:decodeUnit:)
     func submitDecodeBuffer(
         _ dataPtr: UnsafeMutablePointer<UInt8>!,
@@ -944,76 +960,77 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         bufferType: Int32,
         decode decodeUnit: PDECODE_UNIT!
     ) -> Int32 {
-        if decodeUnit.pointee.frameType == FRAME_TYPE_IDR {
-            if bufferType != BUFFER_TYPE_PICDATA {
-                if bufferType == BUFFER_TYPE_VPS
-                    || bufferType == BUFFER_TYPE_SPS
-                    || bufferType == BUFFER_TYPE_PPS
-                {
-                    let startLen = (dataPtr[2] == 0x01) ? 3 : 4
-                    let newData = Data(bytes: dataPtr + startLen, count: Int(length) - startLen)
-                    parameterSetBuffers.append([UInt8](newData))
-                }
-                return DR_OK
+        let key = decodeUnit.pointee.frameType == FRAME_TYPE_IDR
+        if bufferType != BUFFER_TYPE_PICDATA {
+            // The native caller owns parameter sets. Copy them for this IDR only.
+            if key && (bufferType == BUFFER_TYPE_VPS || bufferType == BUFFER_TYPE_SPS || bufferType == BUFFER_TYPE_PPS) {
+                guard length >= 4 else { return DR_NEED_IDR }
+                let prefix = dataPtr[2] == 1 ? 3 : 4
+                guard length > prefix else { return DR_NEED_IDR }
+                parameterSetBuffers.append(NSData(bytes: dataPtr + prefix, length: Int(length) - prefix))
             }
+            return DR_OK
+        }
 
-            if let formatDesc = recreateFormatDescriptionForIDR(
-                dataPtr: dataPtr, length: length
-            ) {
-                self.formatDesc = formatDesc
-                let decoderConfiguration: [String: Any] = [
-                    kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder as String: true,
-                ]
-                
-                // HDR: request 10-bit bi-planar YUV. AV1 HDR: also tag the decoder pixel pool (original fork parity).
-                var attributes: [CFString: Any] = [
-                    kCVPixelBufferMetalCompatibilityKey: true,
-                    kCVPixelBufferPoolMinimumBufferCountKey: 3
-                ]
-                if hdrEnabled {
-                    attributes[kCVPixelBufferPixelFormatTypeKey] = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-                } else {
-                    if (self.videoFormat & VIDEO_FORMAT_MASK_AV1) != 0 {
-                        attributes[kCVPixelBufferPixelFormatTypeKey] = kCVPixelFormatType_Lossless_32BGRA
-                    } else {
-                        attributes[kCVPixelBufferPixelFormatTypeKey] = decodingFormat
-                    }
-                }
-                
-                VTDecompressionSessionCreate(allocator: kCFAllocatorDefault, formatDescription: formatDesc, decoderSpecification: decoderConfiguration as CFDictionary, imageBufferAttributes: attributes as CFDictionary, outputCallback: &decoderCallback, decompressionSessionOut: &session)
-
-            } else {
-                self.formatDesc = nil
-                return DR_NEED_IDR
+        // Every PICDATA pointer comes from malloc in DrSubmitDecodeUnit.
+        // Transfer ownership exactly once, including all early failure paths.
+        var ownsData = true
+        defer {
+            if ownsData { free(dataPtr) }
+            if key { parameterSetBuffers.removeAll(keepingCapacity: true) }
+        }
+        let now = CACurrentMediaTime()
+        let unit = decodeUnit.pointee
+        let polled = LiGetMillis()
+        let rebuild = progressLock.withLock {
+            progress.input(at: now)
+            if unit.enqueueTimeMs >= unit.receiveTimeMs {
+                metrics.assembly.append(Double(unit.enqueueTimeMs - unit.receiveTimeMs))
             }
+            if polled >= unit.enqueueTimeMs {
+                metrics.waiting.append(Double(polled - unit.enqueueTimeMs))
+            }
+            return progress.needsRebuild
+        }
+        guard length > 0 else { return submissionFailed() }
+        if key {
+            guard let next = recreateFormatDescriptionForIDR(dataPtr: dataPtr, length: length)
+            else { return submissionFailed() }
+            let output: OSType = hdrEnabled ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : decodingFormat
+            switch videoSession.prepare(next, output: output, rebuild: rebuild) {
+            case .failed(let status):
+                print("VideoToolbox session failed (\(status))")
+                return submissionFailed()
+            case .created:
+                progressLock.withLock {
+                    progress.rebuilt(at: CACurrentMediaTime())
+                    metrics.sessions += 1
+                    metrics.hardware = videoSession.hardware
+                    metrics.pixelFormat = "–"
+                }
+            case .reused:
+                progressLock.withLock { metrics.reused += 1 }
+            }
+        } else if rebuild {
+            // Hold off on dependent frames until the requested recovery IDR.
+            progressLock.withLock { metrics.waitingForKeyframe += 1 }
+            recoverIfNeeded()
+            return DR_OK
         }
 
-        guard let formatDesc = formatDesc else {
-            return DR_NEED_IDR
+        guard let format = videoSession.format, let session = videoSession.decoder else { return submissionFailed() }
+        ownsData = false
+        guard let sample = createSampleBuffer(dataPtr: dataPtr, length: Int(length),
+                                              formatDesc: format, decodeUnit: decodeUnit)
+        else { return submissionFailed() }
+
+        let started = CACurrentMediaTime()
+        let status = VTDecompressionSessionDecodeFrame(
+            session, sampleBuffer: sample, flags: [._EnableAsynchronousDecompression], infoFlagsOut: nil
+        ) { [weak self] status, flags, image, time, _ in
+            self?.decoded(status: status, flags: flags, image: image, time: time, format: format, started: started)
         }
-
-        guard let session = session else {
-            free(dataPtr)
-            return DR_NEED_IDR
-        }
-
-        guard let sampleBuffer = createSampleBuffer(
-            dataPtr: dataPtr,
-            length: Int(length),
-            formatDesc: formatDesc,
-            decodeUnit: decodeUnit
-        ) else {
-            free(dataPtr)
-            return DR_NEED_IDR
-        }
-
-        VTDecompressionSessionDecodeFrame(session, sampleBuffer: sampleBuffer, flags: [._EnableAsynchronousDecompression], frameRefcon: nil, infoFlagsOut: nil)
-
-        if decodeUnit.pointee.frameType == FRAME_TYPE_IDR {
-            callbacks.videoContentShown()
-        }
-
-        return DR_OK
+        return status == noErr ? DR_OK : submissionFailed()
     }
 
     // MARK: - Helper: Recreate Format Description for IDR
@@ -1040,13 +1057,9 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
     /// Creates an H.264 `CMVideoFormatDescription` from the stored `parameterSetBuffers`.
     private func createH264FormatDescription() -> CMVideoFormatDescription? {
         let parameterSetCount = parameterSetBuffers.count
-        var paramPtrs: [UnsafePointer<UInt8>] = []
-        var paramSizes: [Int] = []
-
-        for (index, ps) in parameterSetBuffers.enumerated() {
-            paramPtrs.append(UnsafePointer<UInt8>(parameterSetBuffers[index]))
-            paramSizes.append(ps.count)
-        }
+        guard parameterSetCount > 0 else { return nil }
+        let paramPtrs = parameterSetBuffers.map { $0.bytes.assumingMemoryBound(to: UInt8.self) }
+        let paramSizes = parameterSetBuffers.map(\.length)
 
         var fromatDesc: CMFormatDescription?
         let status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
@@ -1068,13 +1081,9 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
     /// Creates an HEVC `CMVideoFormatDescription` from the stored `parameterSetBuffers`.
     private func createHEVCFormatDescription() -> CMVideoFormatDescription? {
         let parameterSetCount = parameterSetBuffers.count
-        var paramPtrs: [UnsafePointer<UInt8>] = []
-        var paramSizes: [Int] = []
-
-        for ps in parameterSetBuffers {
-            paramPtrs.append(UnsafePointer<UInt8>(ps))
-            paramSizes.append(ps.count)
-        }
+        guard parameterSetCount > 0 else { return nil }
+        let paramPtrs = parameterSetBuffers.map { $0.bytes.assumingMemoryBound(to: UInt8.self) }
+        let paramSizes = parameterSetBuffers.map(\.length)
 
         // Prepare metadata dictionary
         let videoFormatParams = NSMutableDictionary()
@@ -1110,7 +1119,7 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         let tags = formatLock.withLock { hdrTags }
         do {
             return try frameData.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) -> CMVideoFormatDescription in
-                var mutableBuffer = UnsafeMutableBufferPointer<UInt8>(mutating: buffer.bindMemory(to: UInt8.self))
+                let mutableBuffer = UnsafeMutableBufferPointer<UInt8>(mutating: buffer.bindMemory(to: UInt8.self))
                 let fd = try CMVideoFormatDescriptionCreateFromAV1SequenceHeaderOBUWithAV1C(
                     mutableBuffer,
                     masteringDisplayColorVolume: tags.mastering,
@@ -1155,12 +1164,14 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
                 blockBufferOut: &frameBlockBuffer
             )
             if statusDataBlock != kCMBlockBufferNoErr {
+                free(dataPtr)
                 print("CMBlockBufferCreateWithMemoryBlock failed: \(statusDataBlock)")
                 return nil
             }
             // Now the CMBlockBuffer controls freeing `dataPtr`
         }
 
+        guard let frameBlockBuffer else { return nil }
         // Build the sample buffer
         var sampleBuffer: CMSampleBuffer?
         var sampleTiming = CMSampleTimingInfo(
@@ -1243,6 +1254,10 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
     private func annexBBufferToCMSampleBuffer(buffer: UnsafeMutableBufferPointer<UInt8>, videoFormat: CMFormatDescription) -> CMBlockBuffer? {
         let (naluIndices, elgibleForModifyInPlace) = findNaluIndices(bufferBounded: buffer)
 
+        guard !naluIndices.isEmpty, naluIndices.allSatisfy({ $0.payloadSize > 0 }) else {
+            free(buffer.baseAddress)
+            return nil
+        }
         if elgibleForModifyInPlace {
             return annexBBufferToCMSampleBufferModifyInPlace(buffer: buffer, videoFormat: videoFormat, naluIndices: naluIndices)
         } else {
@@ -1252,7 +1267,7 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
 
     private func annexBBufferToCMSampleBufferWithCopy(buffer: UnsafeMutableBufferPointer<UInt8>, videoFormat _: CMFormatDescription, naluIndices: [NaluIndex]) -> CMBlockBuffer? {
         var err: OSStatus = 0
-        defer { buffer.deallocate() }
+        defer { free(buffer.baseAddress) }
 
         // replacing the 3/4 nalu headers with a 4 byte length, so add an extra byte on top of the original length for each 3-byte nalu header
         let blockBufferLength = buffer.count + naluIndices.filter(\.threeByteHeader).count
@@ -1295,7 +1310,7 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
                 pointer.advanced(by: offset + 3).pointee = UInt8((index.payloadSize) & 0xFF)
                 offset += 4
 
-                pointer.advanced(by: offset).update(from: bytes.advanced(by: index.payloadStartOffset), count: blockBufferSize - offset)
+                pointer.advanced(by: offset).update(from: bytes.advanced(by: index.payloadStartOffset), count: index.payloadSize)
                 offset += index.payloadSize
             }
         }
@@ -1309,9 +1324,9 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         let umrbp = UnsafeMutableRawBufferPointer(start: buffer.baseAddress, count: buffer.count)
         
         // Safe allocation with graceful frame dropping on OOM
-        guard let bb = try? CMBlockBuffer(buffer: umrbp, deallocator: { _, _ in buffer.deallocate() }, flags: .assureMemoryNow) else {
+        guard let bb = try? CMBlockBuffer(buffer: umrbp, deallocator: { _, _ in free(buffer.baseAddress) }, flags: .assureMemoryNow) else {
             print("⚠️ Failed to create CMBlockBuffer from buffer (\(buffer.count) bytes) - dropping frame due to memory pressure")
-            buffer.deallocate()
+            free(buffer.baseAddress)
             return nil
         }
 
@@ -1329,45 +1344,19 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         return bb
     }
 
-    // MARK: - Rendering to the Drawable
-
-    /**
-     * Instead of using AVSampleBufferDisplayLayer, hand the sample buffer off
-     * to your rendering pipeline. For example:
-     * 1) Create a CVPixelBuffer from the sample buffer
-     * 2) Wrap it in a Metal texture (using `CVMetalTextureCacheCreateTextureFromImage`)
-     * 3) Enqueue the texture in a command buffer or store in a GPU queue
-     *
-     * This is a placeholder function for demonstration.
-     */
-    private func renderSampleBufferToDrawable(_ sampleBuffer: CMSampleBuffer) {
-        guard let formatDescription: CMFormatDescription = CMSampleBufferGetFormatDescription(sampleBuffer) else { return }
-
-        let mediaType: CMMediaType = CMFormatDescriptionGetMediaType(formatDescription)
-
-        if mediaType == kCMMediaType_Audio {
-            print("this was an audio sample....")
-            return
-        }
-
-        // Example: Convert to CVPixelBuffer
-        guard var imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
-            return
-        }
-        let drawable = try! drawableQueue!.nextDrawable()
-        drawable.texture.replace(region: .init(), mipmapLevel: 0, withBytes: &imageBuffer, bytesPerRow: CVPixelBufferGetBytesPerRow(imageBuffer))
-
-        drawable.present()
-        print("Render sample buffer to custom drawable pipeline")
-    }
-
     // MARK: - HDR Mode
 
     func setHdrMode(_ enabled: Bool) {
+        guard input.active else { return }
         let next = HDRStreamTags(mastering: HDRParsingUtils.parseHDRDisplayMetadata(enabled),
                                  light: HDRParsingUtils.parseHDRLightMetadata(enabled))
         let changed = formatLock.withLock { hdrTags.replaceIfChanged(next) }
-        if changed { LiRequestIdrFrame() }
+        if changed {
+            input.queue.async { [weak self] in
+                guard self?.input.active == true else { return }
+                LiRequestIdrFrame()
+            }
+        }
     }
 
     /// Sync constants with `Shaders.metal` `chromaHaloRimFragment` / `Reactive1ChromosphereReach`.
@@ -1407,8 +1396,6 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         
         let vertexFunction = library.makeFunction(name: "copyVertexShader")
         
-        // We always request single-plane RGBA output from VT (RGBA16F for HDR, BGRA8 for SDR),
-        // so always use the HDR copy fragment (no YUV conversion).
         let fragmentFunction = library.makeFunction(name: fragment)
         
         let pipelineDescriptor = MTLRenderPipelineDescriptor()

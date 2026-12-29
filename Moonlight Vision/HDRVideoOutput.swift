@@ -53,6 +53,8 @@ final class HDRVideoRoute {
     var liveSignal: HDRStreamSignal? {
         lock.withLock { signal }
     }
+
+    var output: HDRVideoOutput? { lock.withLock { selection.video } }
 }
 
 /// Wrap a decoded image in a sample without copying or re-encoding its pixels.
@@ -100,21 +102,48 @@ struct HDRVideoSamples {
 /// One renderer per RealityKit video material. Never queue a second decode,
 /// block the network thread, or accumulate a backlog of late frames.
 final class HDRVideoOutput {
+    enum Submission { case accepted, busy, backpressure, failed }
     let renderer = AVSampleBufferVideoRenderer()
     private var samples = HDRVideoSamples()
     private let lock = NSLock()
     private var blockedSince: TimeInterval?
     private var failed = false
     private let fallback: (HDRVideoOutput) -> Void
+    private let metricsLock = NSLock()
+    private var droppedFrames: Int?
+    private var sampling = false
 
     init(fallback: @escaping (HDRVideoOutput) -> Void) {
         self.fallback = fallback
     }
 
     func enqueue(_ image: CVPixelBuffer, source: CMFormatDescription?, time: CMTime) -> Bool {
-        guard lock.try() else { return false }
+        submit(image, source: source, time: time) == .accepted
+    }
+
+    /// Only requested by the overlay. Never block frame delivery on metrics.
+    func sampleDrops() -> Int? {
+        let (snapshot, pending) = metricsLock.withLock {
+            let wasPending = sampling
+            sampling = true
+            return (droppedFrames, wasPending)
+        }
+        if !pending {
+            renderer.loadVideoPerformanceMetrics { [weak self] metrics in
+                guard let self else { return }
+                self.metricsLock.withLock {
+                    self.droppedFrames = metrics?.numberOfDroppedFrames
+                    self.sampling = false
+                }
+            }
+        }
+        return snapshot
+    }
+
+    func submit(_ image: CVPixelBuffer, source: CMFormatDescription?, time: CMTime) -> Submission {
+        guard lock.try() else { return .busy }
         defer { lock.unlock() }
-        guard !failed else { return false }
+        guard !failed else { return .failed }
         guard renderer.status != .failed, !renderer.requiresFlushToResumeDecoding else { return fail() }
         guard renderer.isReadyForMoreMediaData else {
             let now = ProcessInfo.processInfo.systemUptime
@@ -123,18 +152,18 @@ final class HDRVideoOutput {
             } else {
                 blockedSince = now
             }
-            return false
+            return .backpressure
         }
         blockedSince = nil
         guard let sample = samples.make(image, source: source, time: time) else { return fail() }
         renderer.enqueue(sample)
-        return true
+        return .accepted
     }
 
-    private func fail() -> Bool {
+    private func fail() -> Submission {
         failed = true
         fallback(self)
-        return false
+        return .failed
     }
 }
 

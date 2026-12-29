@@ -18,4 +18,7 @@
 
 - (int)submitDecodeBuffer:(unsigned char *)data length:(int)length bufferType:(int)bufferType decodeUnit:(PDECODE_UNIT)du;
 
+@optional
+- (NSString*) performanceSummary;
+
 @end

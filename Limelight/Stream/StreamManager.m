@@ -27,6 +27,8 @@
     UIView* _renderView;
     id<ConnectionCallbacks> _callbacks;
     Connection* _connection;
+    __weak id<AnyVideoDecoderRenderer> _statsRenderer;
+    BOOL _stopRequested;
     
     id<AnyVideoDecoderRenderer> __strong (^_rendererProvider)(void);
 }
@@ -100,7 +102,10 @@
     
     // Initializing the renderer must be done on the main thread
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->_stopRequested) { return; }
         id<AnyVideoDecoderRenderer> __strong renderer = self->_rendererProvider();
+        self->_statsRenderer = renderer;
+        self->_rendererProvider = nil;
 //        VideoDecoderRenderer* renderer = [[VideoDecoderRenderer alloc] initWithView:self->_renderView callbacks:self->_callbacks streamAspectRatio:(float)self->_config.width / (float)self->_config.height useFramePacing:self->_config.useFramePacing];
         self->_connection = [[Connection alloc] initWithConfig:self->_config renderer:renderer connectionCallbacks:self->_callbacks];
         NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
@@ -110,11 +115,19 @@
 
 - (void) stopStream
 {
-    [_connection terminate];
+    [self stopStreamWithCompletion:nil];
 }
 
 - (void) stopStreamWithCompletion:(void (^)(void))completion
 {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self stopStreamWithCompletion:completion]; });
+        return;
+    }
+    _stopRequested = YES;
+    _statsRenderer = nil;
+    _rendererProvider = nil;
+    [self cancel];
     if (!_connection) {
         if (completion) {
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -169,6 +182,15 @@
 }
 
 - (NSString*) getStatsOverlayText {
+    NSString* stream = [self networkStatsText];
+    id<AnyVideoDecoderRenderer> output = _statsRenderer;
+    if ([output respondsToSelector:@selector(performanceSummary)]) {
+        return [NSString stringWithFormat:@"%@\n%@", stream ?: @"Waiting for stream stats…", [output performanceSummary]];
+    }
+    return stream;
+}
+
+- (NSString*) networkStatsText {
     video_stats_t stats;
     
     if (!_connection) {
@@ -199,13 +221,14 @@
         hostProcessingString = @"";
     }
     
-    float interval = stats.endTime - stats.startTime;
-    return [NSString stringWithFormat:@"Video stream: %dx%d %.2f FPS (Codec: %@)\nFrames dropped by your network connection: %.2f%%\nAverage network latency: %@%@",
-            _config.width,
-            _config.height,
-            stats.totalFrames / interval,
+    double interval = stats.endTime - stats.startTime;
+    if (interval <= 0 || stats.totalFrames <= 0) { return nil; }
+    return [NSString stringWithFormat:@"%dx%d @ %d · %@\nSource %.2f FPS · received %.2f FPS · gaps %.2f%%\nNetwork RTT %@%@",
+            stats.width, stats.height, stats.frameRate,
             [_connection getActiveCodecName],
-            stats.networkDroppedFrames / interval,
+            stats.totalFrames / interval,
+            stats.receivedFrames / interval,
+            100.0 * stats.networkDroppedFrames / stats.totalFrames,
             latencyString,
             hostProcessingString];
 }
@@ -232,7 +255,7 @@
     return @{
         @"sampleSeconds": @(interval),
         @"streamUptimeSeconds": @([_connection streamUptimeSeconds]),
-        @"fps": @(stats.totalFrames / interval),
+        @"fps": @(stats.receivedFrames / interval),
         @"dropsPerSecond": @(stats.networkDroppedFrames / interval),
         @"rttMs": hasRtt ? @(rtt) : @(-1),
     };

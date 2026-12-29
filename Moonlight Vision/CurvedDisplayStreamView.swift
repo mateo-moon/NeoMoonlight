@@ -1235,10 +1235,7 @@ struct _CurvedDisplayStreamView: View {
     }
     
     @State private var firstFrameReceived = false
-    @State private var idrWatchdogTimer1: Timer?
-    @State private var idrWatchdogTimer2: Timer?
     @State private var postFirstFrameRebindTimer: Timer?
-    @State private var guestAggressiveIDRTimer: Timer?
     
     var allowedScaleMax: Float { 8.0 }
     var cornerRadiusFraction: Float { removeRoundedCorners ? 0.0 : 0.018 }
@@ -1296,7 +1293,11 @@ struct _CurvedDisplayStreamView: View {
                         print("Suspending stream due to background")
                         needsResume = true
                         viewModel.isSuspendingForBackground = true
-                        streamMan?.stopStream()
+                        releaseVideoResources()
+                        ConnectionSerializer.shared.notifyStopBegun()
+                        streamMan?.stopStream(completion: {
+                            Task { @MainActor in ConnectionSerializer.shared.notifyStopComplete() }
+                        })
                         streamMan = nil
                         controllerSupport?.cleanup()
                         BluetoothMouseRouting.releasePointerLock()
@@ -5051,6 +5052,9 @@ struct _CurvedDisplayStreamView: View {
     }
 
     private func updateScreenMaterial() {
+        if renderGateOpen && !hasPerformedTeardown && !hdrComparison.usesApple {
+            videoDecoder?.prepareMetalIfNeeded()
+        }
         if videoMode == .sideBySide3D, var mat = surfaceMaterial {
             try? mat.setParameter(name: "texture", value: .textureResource(texture))
             surfaceMaterial = mat
@@ -5875,24 +5879,17 @@ struct _CurvedDisplayStreamView: View {
             return
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            guard !self.hasPerformedTeardown, self.viewModel.activelyStreaming, self.streamMan == nil else {
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            await ConnectionSerializer.shared.waitUntilReadyToStart()
+            guard !self.needsResume, !self.hasPerformedTeardown, self.viewModel.activelyStreaming, self.streamMan == nil else {
                 print("[CurvedDisplay] Aborting stream start - Teardown: \(self.hasPerformedTeardown), Streaming: \(self.viewModel.activelyStreaming), Exists: \(self.streamMan != nil)")
                 return
             }
             
             self.renderGateOpen = true
             self.firstFrameReceived = false
-            self.idrWatchdogTimer1?.invalidate(); self.idrWatchdogTimer1 = nil
-            self.idrWatchdogTimer2?.invalidate(); self.idrWatchdogTimer2 = nil
             self.postFirstFrameRebindTimer?.invalidate(); self.postFirstFrameRebindTimer = nil
-            self.idrWatchdogTimer1 = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { _ in
-                if !self.firstFrameReceived { LiRequestIdrFrame() }
-            }
-            self.idrWatchdogTimer2 = Timer.scheduledTimer(withTimeInterval: 0.9, repeats: false) { _ in
-                if !self.firstFrameReceived { LiRequestIdrFrame() }
-            }
-            
             // CRITICAL: Sync HDR settings from panel to safeHDRSettings BEFORE decoder creation
             self.syncHDRSettingsForStreamStart()
             DispatchQueue.main.async {
@@ -5929,72 +5926,38 @@ struct _CurvedDisplayStreamView: View {
                             default: return (1.0, 1.0, 0.0)
                             }
                         },
+                        guestStream: self.viewModel.isCoopSession && self.viewModel.assignedControllerSlot == 1,
+                        onFirstOutput: { decoder in
+                            guard self.renderGateOpen, self.videoDecoder === decoder,
+                                  !self.hasPerformedTeardown, !self.firstFrameReceived else { return }
+                            self.correctedResolution = decoder.resolution
+                            self.firstFrameReceived = true
+                            self.postFirstFrameRebindTimer?.invalidate()
+                            self.postFirstFrameRebindTimer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: false) { [weak decoder] _ in
+                                guard let decoder, self.videoDecoder === decoder, self.renderGateOpen else { return }
+                                self.updateScreenMaterial()
+                            }
+                            self.controllerSupport?.connectionEstablished()
+                            self.syncCurvedGamepadSession()
+                            self.startHideTimer()
+                            self.micChromeFade.streamControlsShown()
+                            self.syncReactiveLightingVisualsAfterFramesReady()
+                        },
                         callbackToRender: { textureQueue, haloQueue, correctedResolution in
-                            guard self.renderGateOpen else { return }
-
-                            // Push frame and UI metadata directly to Main Thread (Bypasses RealityKit traffic jam)
-                            DispatchQueue.main.async {
-                                // DIRECT PUSH: Instantly paint the new frame to the curved screen
-                                self.texture.replace(withDrawables: textureQueue)
-
-                                // Chromosphere: wire up the downsampled bloom texture on first frame
-                                if let haloQueue {
-                                    if self.chromosphereTexture == nil {
-                                        let mipShift = ChromaHaloDownsample.mipShift
-                                        let cw = max(1, Int(self.streamConfig.width) >> mipShift)
-                                        let ch = max(1, Int(self.streamConfig.height) >> mipShift)
-                                        let bpp = self.viewModel.streamSettings.enableHdr ? 8 : 4
-                                        if let tex = try? TextureResource(
-                                            dimensions: .dimensions(width: cw, height: ch),
-                                            format: .raw(pixelFormat: self.viewModel.streamSettings.enableHdr ? .rgba16Float : .bgra8Unorm_srgb),
-                                            contents: .init(mipmapLevels: [.mip(data: Data(count: bpp * cw * ch), bytesPerRow: bpp * cw)])
-                                        ) {
-                                            self.chromosphereTexture = tex
-                                            tex.replace(withDrawables: haloQueue)
-                                        }
-                                    }
-                                }
-
-                                if let correctedResolution {
-                                    self.correctedResolution = correctedResolution
-                                }
-
-                                // First Frame Logic
-                                if !self.firstFrameReceived {
-                                    self.firstFrameReceived = true
-                                    self.idrWatchdogTimer1?.invalidate(); self.idrWatchdogTimer1 = nil
-                                    self.idrWatchdogTimer2?.invalidate(); self.idrWatchdogTimer2 = nil
-                                    self.guestAggressiveIDRTimer?.invalidate(); self.guestAggressiveIDRTimer = nil
-
-                                    self.postFirstFrameRebindTimer?.invalidate()
-                                    self.postFirstFrameRebindTimer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: false) { _ in
-                                        self.updateScreenMaterial()
-                                    }
-
-                                    self.controllerSupport?.connectionEstablished()
-                                    self.syncCurvedGamepadSession()
-                                    self.startHideTimer()
-                                    self.micChromeFade.streamControlsShown()
-
-                                    // Chromosphere opacity requires firstFrameReceived; persisted Reactive V1 restores dimLevel earlier.
-                                    self.syncReactiveLightingVisualsAfterFramesReady()
-                                } else if self.dimLevel == 2, self.chromosphereTexture != nil {
-                                    self.updateChromosphereMesh()
-                                }
+                            guard self.renderGateOpen, !self.hasPerformedTeardown else { return }
+                            self.texture.replace(withDrawables: textureQueue)
+                            if let correctedResolution { self.correctedResolution = correctedResolution }
+                            if let haloQueue {
+                                let resource = self.chromosphereTexture ?? (try? videoPlaceholder(hdr: self.viewModel.streamSettings.enableHdr))
+                                resource?.replace(withDrawables: haloQueue)
+                                self.chromosphereTexture = resource
+                                if self.firstFrameReceived && self.dimLevel == 2 { self.updateChromosphereMesh() }
                             }
                         }
                     )
-                    
-                    // Store the decoder reference for controlling reactive dimming
-                    DispatchQueue.main.async {
-                        self.videoDecoder = decoder
-                        if self.firstFrameReceived {
-                            self.syncReactiveLightingVisualsAfterFramesReady()
-                        } else {
-                            self.applyLightingPresetVisuals(previousLevel: 0)
-                        }
-                    }
-                    
+                    // StreamManager calls the provider on the main queue.
+                    self.videoDecoder = decoder
+                    self.applyLightingPresetVisuals(previousLevel: 0)
                     return decoder
                 },
                 connectionCallbacks: self.connectionCallbacks
@@ -6004,48 +5967,14 @@ struct _CurvedDisplayStreamView: View {
                 operationQueue.addOperation(streamMan)
             }
             
-            // AGGRESSIVE GUEST-SIDE IDR REQUESTING
-            // Co-op guests have independent streams - they must request their own IDR frames
-            if self.viewModel.isCoopSession && self.viewModel.assignedControllerSlot == 1 {
-                print("[CurvedDisplay] 🎮 CO-OP GUEST: Starting aggressive IDR requesting")
-                var requestCount = 0
-                let maxRequests = 120 // 60 seconds at 500ms intervals
-                self.guestAggressiveIDRTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { timer in
-                    requestCount += 1
-                    if self.firstFrameReceived {
-                        print("[CurvedDisplay] 🎮 CO-OP GUEST: First frame received! Stopping IDR requests after \(requestCount) requests")
-                        timer.invalidate()
-                        self.guestAggressiveIDRTimer = nil
-                        return
-                    }
-                    if requestCount > maxRequests {
-                        print("[CurvedDisplay] 🎮 CO-OP GUEST: Max IDR requests reached (\(maxRequests)), stopping")
-                        timer.invalidate()
-                        self.guestAggressiveIDRTimer = nil
-                        return
-                    }
-                    print("[CurvedDisplay] 🎮 CO-OP GUEST: Requesting IDR frame #\(requestCount)")
-                    LiRequestIdrFrame()
-                }
-            }
-
         }
     }
-    
+
     private func ensureHDRTextureMatchesSetting() {
         let desiredHDR = viewModel.streamSettings.enableHdr
         if desiredHDR == isHDRTexture { return }
         
-        let width = Int(streamConfig.width)
-        let height = Int(streamConfig.height)
-        let bytesPerPixel = desiredHDR ? 8 : 4
-        let data = Data(count: bytesPerPixel * width * height)
-        
-        if let newTexture = try? TextureResource(
-            dimensions: .dimensions(width: width, height: height),
-            format: .raw(pixelFormat: desiredHDR ? .rgba16Float : .bgra8Unorm_srgb),
-            contents: .init(mipmapLevels: [.mip(data: data, bytesPerRow: bytesPerPixel * width)])
-        ) {
+        if let newTexture = try? videoPlaceholder(hdr: desiredHDR) {
             self.texture = newTexture
             self.isHDRTexture = desiredHDR
             updateScreenMaterial()
@@ -6078,6 +6007,16 @@ struct _CurvedDisplayStreamView: View {
     
     private func refreshEDRHeadroomAndParams() { }
     
+    private func releaseVideoResources() {
+        renderGateOpen = false
+        videoDecoder = nil
+        hdrComparison.reset()
+        chromosphereTexture = nil
+        postFirstFrameRebindTimer?.invalidate()
+        postFirstFrameRebindTimer = nil
+        firstFrameReceived = false
+    }
+
     private func performCompleteTeardown() {
         guard !hasPerformedTeardown else { return }
         hasPerformedTeardown = true
@@ -6093,20 +6032,13 @@ struct _CurvedDisplayStreamView: View {
         stopPresetAnchorMonitoring()
         
         // CRITICAL: Close render gate BEFORE stopping stream
-        renderGateOpen = false
-        hdrComparison.reset()
+        releaseVideoResources()
         
         statsTimer?.invalidate()
         hideTimer?.invalidate()
         micChromeFade.invalidate()
         presetOverlayTimer?.invalidate()
         moonlightCycleTimer?.invalidate()
-        
-        idrWatchdogTimer1?.invalidate(); idrWatchdogTimer1 = nil
-        idrWatchdogTimer2?.invalidate(); idrWatchdogTimer2 = nil
-        postFirstFrameRebindTimer?.invalidate(); postFirstFrameRebindTimer = nil
-        guestAggressiveIDRTimer?.invalidate(); guestAggressiveIDRTimer = nil
-        firstFrameReceived = false
         
         streamGamepadSession.detach()
         BluetoothMouseRouting.releasePointerLock()
@@ -6921,16 +6853,8 @@ struct _CurvedDisplayStreamView: View {
         // Note: controllerSupport is created in setupScene (via onAppear), not here
         // Creating it in init causes excessive re-creation on every view update
         
-        let bytesPerPixel = needsHdr ? 8 : 4
-        let data = Data(count: bytesPerPixel * Int(streamConfig.wrappedValue.width) * Int(streamConfig.wrappedValue.height))
-        
-        // Safe texture creation with fallback
         do {
-            self.texture = try TextureResource(
-                dimensions: .dimensions(width: Int(streamConfig.wrappedValue.width), height: Int(streamConfig.wrappedValue.height)),
-                format: .raw(pixelFormat: needsHdr ? .rgba16Float : .bgra8Unorm_srgb),
-                contents: .init(mipmapLevels: [.mip(data: data, bytesPerRow: bytesPerPixel * Int(streamConfig.wrappedValue.width))])
-            )
+            self.texture = try videoPlaceholder(hdr: needsHdr)
             self.isHDRTexture = needsHdr
         } catch {
             print("⚠️ Failed to create main texture: \(error). Using fallback.")
@@ -8362,11 +8286,8 @@ struct _CurvedDisplayStreamView: View {
     private func startStatsTimer() {
         statsTimer?.invalidate()
         statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
-            if let streamMan = self.streamMan, let stats = streamMan.getStatsOverlayText() {
-                DispatchQueue.main.async {
-                    self.statsOverlayText = stats
-                }
-            }
+            guard let streamMan = self.streamMan else { return }
+            self.statsOverlayText = streamMan.getStatsOverlayText() ?? "Waiting for stream stats…"
         }
     }
 
@@ -8393,6 +8314,7 @@ struct _CurvedDisplayStreamView: View {
 
         Task {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                releaseVideoResources()
                 BitrateInPlaceReconnect.stopStreamManager(streamMan, clearReference: { self.streamMan = nil }) {
                     cont.resume()
                 }

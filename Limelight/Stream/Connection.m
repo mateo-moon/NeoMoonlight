@@ -30,9 +30,14 @@
     char _appVersionString[32];
     char _gfeVersionString[32];
     char _rtspSessionUrl[128];
+    NSUUID* _sessionID;
+    id<AnyVideoDecoderRenderer> _pendingRenderer;
+    id<ConnectionCallbacks> _pendingCallbacks;
 }
 
 static NSLock* initLock;
+// Native callbacks are process-wide. Only the owner may interrupt or release them.
+static NSUUID* activeSessionID;
 static OpusMSDecoder* opusDecoder;
 static id<ConnectionCallbacks> _callbacks;
 static int lastFrameNumber;
@@ -61,11 +66,16 @@ void ResetConnectionStaticState(void) {}
 int DrDecoderSetup(int videoFormat, int width, int height, int redrawRate, void* context, int drFlags)
 {
     [renderer setupWithVideoFormat:videoFormat width:width height:height frameRate:redrawRate];
+    [videoStatsLock lock];
     lastFrameNumber = 0;
     activeVideoFormat = videoFormat;
     streamSessionStartTime = 0;
     memset(&currentVideoStats, 0, sizeof(currentVideoStats));
     memset(&lastVideoStats, 0, sizeof(lastVideoStats));
+    currentVideoStats.width = width;
+    currentVideoStats.height = height;
+    currentVideoStats.frameRate = redrawRate;
+    [videoStatsLock unlock];
     return 0;
 }
 
@@ -83,7 +93,7 @@ void DrStop(void)
 {
     // We return lastVideoStats because it is a complete 1 second window
     [videoStatsLock lock];
-    if (lastVideoStats.endTime != 0) {
+    if (lastVideoStats.endTime != 0 && CACurrentMediaTime() - lastVideoStats.endTime < 2.5) {
         memcpy(stats, &lastVideoStats, sizeof(*stats));
         [videoStatsLock unlock];
         return YES;
@@ -95,15 +105,18 @@ void DrStop(void)
 }
 
 -(NSTimeInterval) streamUptimeSeconds {
-    if (streamSessionStartTime == 0) {
-        return 0;
-    }
-    return CACurrentMediaTime() - streamSessionStartTime;
+    [videoStatsLock lock];
+    CFTimeInterval start = streamSessionStartTime;
+    [videoStatsLock unlock];
+    return start == 0 ? 0 : CACurrentMediaTime() - start;
 }
 
 -(NSString*) getActiveCodecName
 {
-    switch (activeVideoFormat)
+    [videoStatsLock lock];
+    int format = activeVideoFormat;
+    [videoStatsLock unlock];
+    switch (format)
     {
         case VIDEO_FORMAT_H264:
             return @"H.264";
@@ -141,10 +154,10 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
     }
     
     CFTimeInterval now = CACurrentMediaTime();
-    if (streamSessionStartTime == 0) {
-        streamSessionStartTime = now;
-    }
     if (!lastFrameNumber) {
+        [videoStatsLock lock];
+        streamSessionStartTime = now;
+        [videoStatsLock unlock];
         currentVideoStats.startTime = now;
         lastFrameNumber = decodeUnit->frameNumber;
     }
@@ -157,13 +170,18 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
             lastVideoStats = currentVideoStats;
             [videoStatsLock unlock];
             
-            memset(&currentVideoStats, 0, sizeof(currentVideoStats));
-            currentVideoStats.startTime = now;
+            currentVideoStats = (video_stats_t) {
+                .startTime = now, .width = currentVideoStats.width,
+                .height = currentVideoStats.height, .frameRate = currentVideoStats.frameRate
+            };
         }
         
-        // Any frame number greater than m_LastFrameNumber + 1 represents a dropped frame
-        currentVideoStats.networkDroppedFrames += decodeUnit->frameNumber - (lastFrameNumber + 1);
-        currentVideoStats.totalFrames += decodeUnit->frameNumber - (lastFrameNumber + 1);
+        // A discontinuity can include decoder refreshes as well as network loss.
+        uint32_t delta = (uint32_t)decodeUnit->frameNumber - (uint32_t)lastFrameNumber;
+        if (delta > 1 && delta < INT32_MAX) {
+            currentVideoStats.networkDroppedFrames += delta - 1;
+            currentVideoStats.totalFrames += delta - 1;
+        }
         lastFrameNumber = decodeUnit->frameNumber;
     }
     
@@ -336,36 +354,41 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
 
 void ClStageStarting(int stage)
 {
+    id<ConnectionCallbacks> target = _callbacks;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [_callbacks stageStarting:LiGetStageName(stage)];
+        [target stageStarting:LiGetStageName(stage)];
     });
 }
 
 void ClStageComplete(int stage)
 {
+    id<ConnectionCallbacks> target = _callbacks;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [_callbacks stageComplete:LiGetStageName(stage)];
+        [target stageComplete:LiGetStageName(stage)];
     });
 }
 
 void ClStageFailed(int stage, int errorCode)
 {
+    id<ConnectionCallbacks> target = _callbacks;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [_callbacks stageFailed:LiGetStageName(stage) withError:errorCode portTestFlags:LiGetPortFlagsFromStage(stage)];
+        [target stageFailed:LiGetStageName(stage) withError:errorCode portTestFlags:LiGetPortFlagsFromStage(stage)];
     });
 }
 
 void ClConnectionStarted(void)
 {
+    id<ConnectionCallbacks> target = _callbacks;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [_callbacks connectionStarted];
+        [target connectionStarted];
     });
 }
 
 void ClConnectionTerminated(int errorCode)
 {
+    id<ConnectionCallbacks> target = _callbacks;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [_callbacks connectionTerminated: errorCode];
+        [target connectionTerminated: errorCode];
     });
 }
 
@@ -384,16 +407,19 @@ void ClRumble(unsigned short controllerNumber, unsigned short lowFreqMotor, unsi
 
 void ClConnectionStatusUpdate(int status)
 {
+    id<ConnectionCallbacks> target = _callbacks;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [_callbacks connectionStatusUpdate:status];
+        [target connectionStatusUpdate:status];
     });
 }
 
 void ClSetHdrMode(bool enabled)
 {
+    id<ConnectionCallbacks> target = _callbacks;
+    id<AnyVideoDecoderRenderer> output = renderer;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [renderer setHdrMode:enabled];
-        [_callbacks setHdrMode:enabled];
+        [output setHdrMode:enabled];
+        [target setHdrMode:enabled];
     });
 }
 
@@ -404,15 +430,17 @@ void ClRumbleTriggers(uint16_t controllerNumber, uint16_t leftTriggerMotor, uint
 
 void ClSetMotionEventState(uint16_t controllerNumber, uint8_t motionType, uint16_t reportRateHz)
 {
+    id<ConnectionCallbacks> target = _callbacks;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [_callbacks setMotionEventState:controllerNumber motionType:motionType reportRateHz:reportRateHz];
+        [target setMotionEventState:controllerNumber motionType:motionType reportRateHz:reportRateHz];
     });
 }
 
 void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t b)
 {
+    id<ConnectionCallbacks> target = _callbacks;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [_callbacks setControllerLed:controllerNumber r:r g:g b:b];
+        [target setControllerLed:controllerNumber r:r g:g b:b];
     });
 }
 
@@ -426,7 +454,10 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
     // Interrupt any action blocking LiStartConnection(). This is
     // thread-safe and done outside initLock on purpose, since we
     // won't be able to acquire it if LiStartConnection is in progress.
-    LiInterruptConnection();
+    [self cancel];
+    @synchronized (initLock) {
+        if (activeSessionID == self->_sessionID) { LiInterruptConnection(); }
+    }
     
     // We dispatch this async to get out because this can be invoked
     // on a thread inside common and we don't want to deadlock. It also avoids
@@ -440,7 +471,18 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
         // Run LiStopConnection() and wait for it to truly finish.
         // LiStopConnection() can occasionally be slow (audio thread shutdown),
         // but we must wait — firing the completion early is what caused crashes.
-        LiStopConnection();
+        if (activeSessionID == self->_sessionID) {
+            LiStopConnection();
+            @synchronized (initLock) {
+                activeSessionID = nil;
+            }
+            // All native workers are joined. Already queued main-thread events
+            // hold their own callback targets until delivery.
+            renderer = nil;
+            _callbacks = nil;
+        }
+        self->_pendingRenderer = nil;
+        self->_pendingCallbacks = nil;
         
         [initLock unlock];
         
@@ -460,13 +502,11 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
 
     // Use a lock to ensure that only one thread is initializing
     // or deinitializing a connection at a time.
-    if (initLock == nil) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
         initLock = [[NSLock alloc] init];
-    }
-    
-    if (videoStatsLock == nil) {
         videoStatsLock = [[NSLock alloc] init];
-    }
+    });
     
     NSString *rawAddress = [Utils addressPortStringToAddress:config.host];
     strncpy(_hostString,
@@ -497,8 +537,9 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
     }
     _serverInfo.serverCodecModeSupport = config.serverCodecModeSupport;
 
-    renderer = myRenderer;
-    _callbacks = callbacks;
+    _sessionID = [NSUUID UUID];
+    _pendingRenderer = myRenderer;
+    _pendingCallbacks = callbacks;
 
     LiInitializeStreamConfiguration(&_streamConfig);
     _streamConfig.width = config.width;
@@ -574,17 +615,40 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
     if (![initLock lockBeforeDate:deadline]) {
         Log(LOG_E, @"[Connection] initLock timed out after 10s — previous connection cleanup may be hung.");
         dispatch_async(dispatch_get_main_queue(), ^{
-            [_callbacks stageFailed:@"Connection cleanup timed out" withError:-1 portTestFlags:0];
+            [self->_pendingCallbacks stageFailed:"Connection cleanup timed out" withError:-1 portTestFlags:0];
         });
         return;
     }
-    LiStartConnection(&_serverInfo,
+    @synchronized (initLock) {
+        if (self.cancelled || activeSessionID != nil) {
+            [initLock unlock];
+            if (!self.cancelled) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self->_pendingCallbacks stageFailed:"Previous stream still active" withError:-1 portTestFlags:0];
+                });
+            }
+            return;
+        }
+        activeSessionID = _sessionID;
+        renderer = _pendingRenderer;
+        _callbacks = _pendingCallbacks;
+        _pendingRenderer = nil;
+        _pendingCallbacks = nil;
+    }
+    int result = LiStartConnection(&_serverInfo,
                       &_streamConfig,
                       &_clCallbacks,
                       &_drCallbacks,
                       &_arCallbacks,
                       NULL, 0,
                       NULL, 0);
+    if (result != 0) {
+        @synchronized (initLock) {
+            activeSessionID = nil;
+        }
+        renderer = nil;
+        _callbacks = nil;
+    }
     [initLock unlock];
 }
 

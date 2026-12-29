@@ -57,27 +57,6 @@ private enum FlatTopControlsMetrics {
     }
 }
 
-// MARK: - Frame Mailbox (Thread-Safe Handoff) - Flat Display Version
-// Uses OSAllocatedUnfairLock for nanosecond-level access - critical for 120Hz M5 support.
-final class FlatFrameMailbox: @unchecked Sendable {
-    // OSAllocatedUnfairLock spins briefly instead of sleeping the thread.
-    // This prevents missed V-Sync deadlines at 120Hz (8.3ms budget).
-    // The lock protects the optional DrawableQueue state directly.
-    private let lock = OSAllocatedUnfairLock<TextureResource.DrawableQueue?>(initialState: nil)
-    
-    func deposit(_ drawable: TextureResource.DrawableQueue) {
-        lock.withLock { $0 = drawable }
-    }
-    
-    func collect() -> TextureResource.DrawableQueue? {
-        lock.withLock {
-            let d = $0
-            $0 = nil
-            return d
-        }
-    }
-}
-
 // MARK: - Input Capture View
 
 struct FlatInputCaptureView: UIViewRepresentable {
@@ -843,9 +822,6 @@ struct _FlatDisplayStreamView: View {
     @State private var screen: ModelEntity = ModelEntity()
     @State private var surfaceMaterial: ShaderGraphMaterial?
     
-    // Frame Mailbox for stutter-free, dizziness-free video display
-    private let frameMailbox = FlatFrameMailbox()
-    
     @State private var lastUpdateSize: CGSize = .zero
     @State private var lastPhysicalWidth: Float = 0
     @AppStorage("removeRoundedCorners") private var removeRoundedCorners: Bool = false
@@ -904,9 +880,6 @@ struct _FlatDisplayStreamView: View {
     @State private var streamEpoch: Int = 0
     @State private var startingStream: Bool = false
     @State private var firstFrameSeenEpoch: Int = -1
-    @State private var watchdogIDR1: DispatchWorkItem?
-    @State private var watchdogIDR2: DispatchWorkItem?
-    @State private var guestAggressiveIDRTimer: Timer?
     @State private var reclaimKeyboardFocus: Int = 0
     @State private var streamVolumeBeforeMute: Float = 127
     @State private var streamPeekThroughActive = false
@@ -958,19 +931,9 @@ struct _FlatDisplayStreamView: View {
         // DEBUG: Log view creation with sessionUUID to verify fresh instance
         debugLog("🟢 INIT - sessionUUID: \(streamConfig.wrappedValue.sessionUUID)")
         
-        let width = Int(streamConfig.wrappedValue.width)
-        let height = Int(streamConfig.wrappedValue.height)
-        let bytesPerPixel = needsHdr ? 8 : 4
-        let data = Data(count: bytesPerPixel * width * height)
-        
-        // Safe texture creation with fallback
         let initialTexture: TextureResource
         do {
-            initialTexture = try TextureResource(
-                dimensions: .dimensions(width: width, height: height),
-                format: .raw(pixelFormat: needsHdr ? .rgba16Float : .bgra8Unorm_srgb),
-                contents: .init(mipmapLevels: [.mip(data: data, bytesPerRow: bytesPerPixel * width)])
-            )
+            initialTexture = try videoPlaceholder(hdr: needsHdr)
         } catch {
             print("⚠️ Failed to create initial texture: \(error). Using fallback.")
             let fallbackData = Data(count: 4)
@@ -1011,15 +974,6 @@ struct _FlatDisplayStreamView: View {
                 ZStack {
                     RealityView { content, attachments in
                         setupRealityView(content: content, attachments: attachments)
-                        
-                        // --- THE HEARTBEAT FIX ---
-                        // This forces RealityKit to check the mailbox at display refresh rate.
-                        _ = content.subscribe(to: SceneEvents.Update.self) { _ in
-                            if let newFrame = frameMailbox.collect() {
-                                texture.replace(withDrawables: newFrame)
-                            }
-                        }
-                        
                     } update: { content, attachments in
                         updateRealityView(content: content, attachments: attachments, size: fitSize)
                     } attachments: {
@@ -1298,7 +1252,6 @@ struct _FlatDisplayStreamView: View {
                 firstFrameSeenEpoch = streamEpoch
                 renderGateOpen = true
                 rebindScreenMaterial()
-                cancelFirstFrameWatchdogs()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("StreamFirstFrameShownNotification"))) { _ in
@@ -1307,7 +1260,6 @@ struct _FlatDisplayStreamView: View {
                 firstFrameSeenEpoch = streamEpoch
                 renderGateOpen = true
                 rebindScreenMaterial()
-                cancelFirstFrameWatchdogs()
             }
         }
     }
@@ -2009,15 +1961,6 @@ struct _FlatDisplayStreamView: View {
         streamGamepadSession.activateGamepadCapture()
     }
     
-    private func cancelFirstFrameWatchdogs() {
-        watchdogIDR1?.cancel()
-        watchdogIDR2?.cancel()
-        watchdogIDR1 = nil
-        watchdogIDR2 = nil
-        guestAggressiveIDRTimer?.invalidate()
-        guestAggressiveIDRTimer = nil
-    }
-    
     // MARK: - HDR & Presets
     
     /// Pushes persisted HDR panel values into `safeHDRSettings` right before `DrawableVideoDecoder` is created,
@@ -2257,7 +2200,11 @@ struct _FlatDisplayStreamView: View {
                 needsResume = true
                 startingStream = false
                 viewModel.isSuspendingForBackground = true
-                streamMan?.stopStream()
+                renderGateOpen = false
+                ConnectionSerializer.shared.notifyStopBegun()
+                streamMan?.stopStream(completion: {
+                    Task { @MainActor in ConnectionSerializer.shared.notifyStopComplete() }
+                })
                 streamMan = nil
                 controllerSupport?.cleanup()
                 BluetoothMouseRouting.releasePointerLock()
@@ -2400,7 +2347,6 @@ struct _FlatDisplayStreamView: View {
         // CRITICAL: Close render gate BEFORE stopping stream to prevent race conditions
         renderGateOpen = false
         
-        cancelFirstFrameWatchdogs()
         startingStream = false
         
         statsTimer?.invalidate()
@@ -3014,8 +2960,10 @@ struct _FlatDisplayStreamView: View {
         
         startingStream = true
         
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            guard !self.hasPerformedTeardown, self.viewModel.activelyStreaming, self.streamMan == nil else {
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            await ConnectionSerializer.shared.waitUntilReadyToStart()
+            guard !self.needsResume, !self.hasPerformedTeardown, self.viewModel.activelyStreaming, self.streamMan == nil else {
                 print("[FlatDisplay] Aborting stream start - Teardown: \(self.hasPerformedTeardown), Streaming: \(self.viewModel.activelyStreaming), Exists: \(self.streamMan != nil)")
                 self.startingStream = false
                 return
@@ -3064,40 +3012,25 @@ struct _FlatDisplayStreamView: View {
                             default: return (1.0, 1.0, 0.0)
                             }
                         },
+                        guestStream: self.viewModel.isCoopSession && self.viewModel.assignedControllerSlot == 1,
+                        onFirstOutput: { _ in
+                            guard self.renderGateOpen, !self.hasPerformedTeardown,
+                                  self.streamEpoch == myEpoch, self.firstFrameSeenEpoch != myEpoch else { return }
+                            self.firstFrameSeenEpoch = myEpoch
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                                guard self.renderGateOpen, self.streamEpoch == myEpoch else { return }
+                                self.rebindScreenMaterial()
+                            }
+                            self.controllerSupport?.connectionEstablished()
+                            self.syncFlatGamepadSession()
+                            self.startHideTimer()
+                        },
                         callbackToRender: { textureQueue, _, correctedResolution in
-                            guard self.renderGateOpen else { return }
-                            
-                            // 1. Drop frame in mailbox (Zero latency, No blocking)
-                            self.frameMailbox.deposit(textureQueue)
-                            
-                            // 2. Dispatch UI metadata to Main Thread
-                            DispatchQueue.main.async {
-                                guard self.renderGateOpen else { return }
-                                if let correctedResolution {
-                                    self.correctedResolution = correctedResolution
-                                    self.correctedResolutionVersion += 1
-                                }
-                                
-                                // First Frame Logic (matches CurvedDisplay behavior)
-                                if self.firstFrameSeenEpoch != self.streamEpoch {
-                                    self.firstFrameSeenEpoch = self.streamEpoch
-                                    print("[FlatDisplay] First frame received; epoch=\(self.streamEpoch)")
-                                    self.cancelFirstFrameWatchdogs()
-                                    
-                                    // Rebind material after short delay to ensure texture is ready
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                                        self.rebindScreenMaterial()
-                                    }
-                                    
-                                    // Force first frame to display immediately
-                                    if let firstFrame = self.frameMailbox.collect() {
-                                        self.texture.replace(withDrawables: firstFrame)
-                                    }
-
-                                    self.controllerSupport?.connectionEstablished()
-                                    self.syncFlatGamepadSession()
-                                    self.startHideTimer()
-                                }
+                            guard self.renderGateOpen, self.streamEpoch == myEpoch else { return }
+                            self.texture.replace(withDrawables: textureQueue)
+                            if let correctedResolution {
+                                self.correctedResolution = correctedResolution
+                                self.correctedResolutionVersion += 1
                             }
                         }
                     )
@@ -3110,51 +3043,6 @@ struct _FlatDisplayStreamView: View {
                 operationQueue.addOperation(streamMan)
             }
         
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { LiRequestIdrFrame() }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { LiRequestIdrFrame() }
-            
-            let w1 = DispatchWorkItem {
-                if self.streamEpoch == myEpoch && self.firstFrameSeenEpoch != myEpoch && !self.hasPerformedTeardown {
-                    print("[FlatDisplay] Watchdog @0.9s → Requesting IDR (epoch \(myEpoch))")
-                    LiRequestIdrFrame()
-                }
-            }
-            let w2 = DispatchWorkItem {
-                if self.streamEpoch == myEpoch && self.firstFrameSeenEpoch != myEpoch && !self.hasPerformedTeardown {
-                    print("[FlatDisplay] Watchdog @1.8s → Requesting IDR (epoch \(myEpoch))")
-                    LiRequestIdrFrame()
-                }
-            }
-            self.watchdogIDR1 = w1
-            self.watchdogIDR2 = w2
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: w1)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: w2)
-            
-            // AGGRESSIVE GUEST-SIDE IDR REQUESTING
-            // Co-op guests have independent streams - they must request their own IDR frames
-            if self.viewModel.isCoopSession && self.viewModel.assignedControllerSlot == 1 {
-                print("[FlatDisplay] 🎮 CO-OP GUEST: Starting aggressive IDR requesting")
-                var requestCount = 0
-                let maxRequests = 120 // 60 seconds at 500ms intervals
-                self.guestAggressiveIDRTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { timer in
-                    requestCount += 1
-                    if self.firstFrameSeenEpoch == myEpoch {
-                        print("[FlatDisplay] 🎮 CO-OP GUEST: First frame received! Stopping IDR requests after \(requestCount) requests")
-                        timer.invalidate()
-                        self.guestAggressiveIDRTimer = nil
-                        return
-                    }
-                    if requestCount > maxRequests {
-                        print("[FlatDisplay] 🎮 CO-OP GUEST: Max IDR requests reached (\(maxRequests)), stopping")
-                        timer.invalidate()
-                        self.guestAggressiveIDRTimer = nil
-                        return
-                    }
-                    print("[FlatDisplay] 🎮 CO-OP GUEST: Requesting IDR frame #\(requestCount)")
-                    LiRequestIdrFrame()
-                }
-            }
-            
             self.startingStream = false
         }
     }
@@ -3163,18 +3051,8 @@ struct _FlatDisplayStreamView: View {
         let desiredHDR = viewModel.streamSettings.enableHdr
         if desiredHDR == isHDRTexture { return }
         
-        let width = Int(streamConfig.width)
-        let height = Int(streamConfig.height)
-        let bytesPerPixel = desiredHDR ? 8 : 4
-        let data = Data(count: bytesPerPixel * width * height)
-        
-        // Safe texture recreation with fallback
         do {
-            texture = try TextureResource(
-                dimensions: .dimensions(width: width, height: height),
-                format: .raw(pixelFormat: desiredHDR ? .rgba16Float : .bgra8Unorm_srgb),
-                contents: .init(mipmapLevels: [.mip(data: data, bytesPerRow: bytesPerPixel * width)])
-            )
+            texture = try videoPlaceholder(hdr: desiredHDR)
             isHDRTexture = desiredHDR
             screen.model?.materials = [UnlitMaterial(texture: texture)]
         } catch {

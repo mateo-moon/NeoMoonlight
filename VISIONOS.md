@@ -23,6 +23,20 @@ xcodebuild -project Moonlight.xcodeproj -scheme 'Moonlight XrOS' \
 
 Both Debug and Release recover missing video packets using forward error correction (FEC). To test the recovery algorithm with simulated losses, define `LC_ENABLE_FEC_VALIDATION` in the `moonlight-common` Debug target. This test makes complete video blocks wait for extra parity packets and can saturate the receive thread at high bitrates.
 
+On Macs with hardware AV1 decoding, the pipeline test decodes a synthetic 4K HDR keyframe three times and checks eight P010 color samples. It also checks decoder replacement on a metadata change, recovery from missing output and shutdown while a display tick is pending. The 4K drawable test requires Metal.
+
+## Read stream performance
+
+Choose **Show Stats** in the flat or curved stream controls. The overlay refreshes once per second.
+
+* **Source** estimates the host frame rate from frame numbers. **Received** counts frames delivered to the decoder. **Gaps** shows missing frame numbers as a percentage of the total. A decoder refresh can cause gaps too.
+* **Decoded** counts images produced by VideoToolbox. **Accepted** counts Apple Video enqueues or successful Neo drawable submissions. Headset presentation deadlines require a separate RealityKit trace.
+* **p95** shows the 95th percentile in milliseconds over the last 240 measurements at each stage. **Assemble** covers first packet to complete frame. **Queue** covers time waiting for decoder submission. **Decode** ends at the VideoToolbox callback. **Submit** ends at renderer handoff.
+* **Errors** counts decoder and sample failures. **Empty** counts absent or dropped decode outputs. **Busy** and **full** indicate contention or backpressure. **Failed** counts output failures. **Skipped** counts dependent frames waiting for a recovery keyframe.
+* **Sessions**, **reused** and **recovery** count decoder creations, compatible keyframes and refresh requests since this stream started. **Apple drops** comes from the current Apple renderer and can lag by one sample. A dash means no reading is available.
+
+For a device check, keep the same resolution, frame rate, bitrate, HDR settings and screen position. Compare the same scene after warm-up, open and close the controls, switch from Apple Video to Neo and back, and reconnect. Check that the selected renderer returns, the picture resumes, and the counters start fresh. The smaller placeholder and deferred drawable setup only affect resource allocation. The live video keeps its negotiated dimensions.
+
 ## Compare HDR brightness on the curved 2D screen
 
 1. Start an HDR stream. Pause the game and open **HDR**. Turn on **Reference HDR** if needed. The live readout reports the decoded signal and the host display peak when the server supplies it. That peak describes the Windows display. It does not measure the headset.
