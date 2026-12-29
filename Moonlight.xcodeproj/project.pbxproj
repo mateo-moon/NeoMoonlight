@@ -135,6 +135,8 @@
 		DDF84E922EE7B1C100FACAA3 /* Quicksand-Light.ttf in Resources */ = {isa = PBXBuildFile; fileRef = DDF84E912EE7B1C100FACAA3 /* Quicksand-Light.ttf */; };
 		DDF84E942EE7B43800FACAA3 /* Quicksand-Medium.ttf in Resources */ = {isa = PBXBuildFile; fileRef = DDF84E932EE7B43800FACAA3 /* Quicksand-Medium.ttf */; };
 		DDF84E962EE7C50800FACAA3 /* HDRSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = DDF84E952EE7C50800FACAA3 /* HDRSettings.swift */; };
+		C372B2E35DB3409BB62077E2 /* HDRVideoOutput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21EA431F21CB4E7BA23C6119 /* HDRVideoOutput.swift */; };
+		14CDEA7217204D69AD72EA4A /* HDRTestChart.swift in Sources */ = {isa = PBXBuildFile; fileRef = 283D0221E90847A395630803 /* HDRTestChart.swift */; };
 		DDF84E982EE7C66700FACAA3 /* AV1Parser.swift in Sources */ = {isa = PBXBuildFile; fileRef = DDF84E972EE7C66700FACAA3 /* AV1Parser.swift */; };
 		DDF84E9A2EE874EC00FACAA3 /* MetalVideoDecoderRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = DDF84E992EE874EC00FACAA3 /* MetalVideoDecoderRenderer.swift */; };
 		DDF84E9C2EE8BABE00FACAA3 /* CurvedDisplayTutorialView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DDF84E9B2EE8BABE00FACAA3 /* CurvedDisplayTutorialView.swift */; };
@@ -506,6 +508,8 @@
 		DDF84E912EE7B1C100FACAA3 /* Quicksand-Light.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Quicksand-Light.ttf"; sourceTree = "<group>"; };
 		DDF84E932EE7B43800FACAA3 /* Quicksand-Medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Quicksand-Medium.ttf"; sourceTree = "<group>"; };
 		DDF84E952EE7C50800FACAA3 /* HDRSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HDRSettings.swift; sourceTree = "<group>"; };
+		21EA431F21CB4E7BA23C6119 /* HDRVideoOutput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HDRVideoOutput.swift; sourceTree = "<group>"; };
+		283D0221E90847A395630803 /* HDRTestChart.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HDRTestChart.swift; sourceTree = "<group>"; };
 		DDF84E972EE7C66700FACAA3 /* AV1Parser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AV1Parser.swift; sourceTree = "<group>"; };
 		DDF84E992EE874EC00FACAA3 /* MetalVideoDecoderRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalVideoDecoderRenderer.swift; sourceTree = "<group>"; };
 		DDF84E9B2EE8BABE00FACAA3 /* CurvedDisplayTutorialView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CurvedDisplayTutorialView.swift; sourceTree = "<group>"; };
@@ -925,6 +929,8 @@
 				DDF84E992EE874EC00FACAA3 /* MetalVideoDecoderRenderer.swift */,
 				DDF84E972EE7C66700FACAA3 /* AV1Parser.swift */,
 				DDF84E952EE7C50800FACAA3 /* HDRSettings.swift */,
+				21EA431F21CB4E7BA23C6119 /* HDRVideoOutput.swift */,
+				283D0221E90847A395630803 /* HDRTestChart.swift */,
 				DDF84F302EEF010100FACAA3 /* ScreenPresetSettings.swift */,
 				DDCURVMAP012F20A200FACAA3 /* CurvedCurvatureMapping.swift */,
 				DDSCRADJ012F20A200FACAA3 /* ScreenAdjustCurvaturePill.swift */,
@@ -1627,6 +1633,8 @@
 				F7A1190F2B5DDF73001E8686 /* KeyboardSupport.m in Sources */,
 				F7A119102B5DDF73001E8686 /* VideoDecoderRenderer.m in Sources */,
 				DDF84E962EE7C50800FACAA3 /* HDRSettings.swift in Sources */,
+				C372B2E35DB3409BB62077E2 /* HDRVideoOutput.swift in Sources */,
+				14CDEA7217204D69AD72EA4A /* HDRTestChart.swift in Sources */,
 				DDF84F312EEF010100FACAA3 /* ScreenPresetSettings.swift in Sources */,
 				DDCURVMAP022F20A200FACAA3 /* CurvedCurvatureMapping.swift in Sources */,
 				DDSCRADJ022F20A200FACAA3 /* ScreenAdjustCurvaturePill.swift in Sources */,

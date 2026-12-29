@@ -1023,6 +1023,7 @@ struct _CurvedDisplayStreamView: View {
     )
     @StateObject private var hdrParams = HDRTestParams()
     @StateObject private var hdrPanelSettings = HDRSettings(defaultReferenceHDR: true)
+    @StateObject private var hdrComparison = HDRComparison()
     @StateObject private var screenPresetSettings = ScreenPresetSettings()
     @State private var showScreenPresetPanel = false
     @State private var screenPresetRenamingActive = false
@@ -1417,6 +1418,7 @@ struct _CurvedDisplayStreamView: View {
                 handleActiveStreaming(oldValue: oldValue, newValue: newValue)
             }
             .onChange(of: videoMode) { _, _ in
+                if videoMode != .standard2D { hdrComparison.reset() }
                 updateHDRParamsFromPanel()
                 updateScreenMaterial()
             }
@@ -1429,6 +1431,7 @@ struct _CurvedDisplayStreamView: View {
             .onChange(of: showHDRPanel) { _, isOpen in
                 if isOpen { gazeController.cleanup() }
                 if !isOpen {
+                    hdrComparison.setChart(false)
                     hdrPresetRenamingActive = false
                 }
                 updateScreenInteractivity()
@@ -1489,8 +1492,13 @@ struct _CurvedDisplayStreamView: View {
             .onChange(of: hdrPanelSettings.saturation)  { _, _ in updateHDRParamsFromPanel() }
             .onChange(of: hdrPanelSettings.pqExposure)  { _, _ in updateHDRParamsFromPanel() }
             .onChange(of: hdrPanelSettings.referenceHDR) { _, _ in
+                if !hdrPanelSettings.referenceHDR { hdrComparison.reset() }
                 updateHDRParamsFromPanel()
                 updateScreenMaterial()
+            }
+            .onChange(of: hdrComparison.usesApple) { _, _ in
+                updateScreenMaterial()
+                updateChromosphereMesh()
             }
 
         return stateChangesApplied
@@ -3113,6 +3121,7 @@ struct _CurvedDisplayStreamView: View {
                 onLiveUpdate: { updateHDRParamsFromPanel() },
                 attachmentLayoutScale: 1.0,
                 dimInactiveGradingControlsWhenReferenceHDR: true,
+                comparison: videoMode == .standard2D && viewModel.streamSettings.enableHdr ? hdrComparison : nil,
                 onRenamingActiveChanged: { hdrPresetRenamingActive = $0 }
             )
             .allowsHitTesting(true)
@@ -5008,10 +5017,11 @@ struct _CurvedDisplayStreamView: View {
         return videoMode == .standard2D ? HDRParams.reference | HDRParams.linearEDR : HDRParams.reference
     }
 
-    private func videoMaterial() -> UnlitMaterial {
+    private func videoMaterial() -> any RealityKit.Material {
         guard curvedHDRGradeFlags & HDRParams.linearEDR != 0 else {
             return UnlitMaterial(texture: texture)
         }
+        if let material = hdrComparison.material { return material }
         var material = UnlitMaterial(applyPostProcessToneMap: false)
         material.color = .init(texture: .init(texture))
         return material
@@ -5601,7 +5611,8 @@ struct _CurvedDisplayStreamView: View {
 
         if let hdrEnt = attachments.entity(for: "hdrPanel") {
             if hdrEnt.parent !== screen { screen.addChild(hdrEnt) }
-            hdrEnt.position = [0.0 as Float, 0.0 as Float, Float(0.12)]
+            let chartOffset = hdrComparison.showsChart ? -0.24 * CURVED_MAX_WIDTH_METERS * screenAspect : 0
+            hdrEnt.position = [0, chartOffset, 0.12]
             if showHDRPanel {
                 let bounds = hdrEnt.visualBounds(relativeTo: screen)
                 if bounds.extents.x > 0 {
@@ -5872,6 +5883,7 @@ struct _CurvedDisplayStreamView: View {
             
             // Capture texture locally for thread-safe background access
             let localTexture = self.texture
+            let videoRoute = self.hdrComparison.route
             
             self.streamMan = StreamManager(
                 config: self.streamConfig,
@@ -5882,6 +5894,7 @@ struct _CurvedDisplayStreamView: View {
                         aspectRatio: self.screenAspect,
                         useFramePacing: self.streamConfig.useFramePacing,
                         enableHDR: self.viewModel.streamSettings.enableHdr,
+                        hdrVideoRoute: videoRoute,
                         hdrSettingsProvider: { [safeHDRSettings] in safeHDRSettings.value },
                         enhancementsProvider: {
                             let p = self.viewModel.streamSettings.uikitPreset
@@ -6058,6 +6071,7 @@ struct _CurvedDisplayStreamView: View {
         
         // CRITICAL: Close render gate BEFORE stopping stream
         renderGateOpen = false
+        hdrComparison.reset()
         
         statsTimer?.invalidate()
         hideTimer?.invalidate()
@@ -8171,7 +8185,7 @@ struct _CurvedDisplayStreamView: View {
     private func updateChromosphereMesh() {
         guard let decoder = videoDecoder else { return }
 
-        let pipelineActive = usesChromosphereHaloPipeline
+        let pipelineActive = usesChromosphereHaloPipeline && !hdrComparison.usesApple
         decoder.chromaHaloIntensity = pipelineActive ? 1.0 : 0.0
 
         if dimLevel == 2 {
@@ -8185,7 +8199,7 @@ struct _CurvedDisplayStreamView: View {
             applyChromosphereMaterial(
                 to: shell,
                 texture: tex,
-                visible: dimLevel == 2 && firstFrameReceived
+                visible: pipelineActive && firstFrameReceived
             )
         }
     }

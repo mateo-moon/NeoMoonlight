@@ -65,6 +65,7 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
 
     let callbackToRender: @MainActor (TextureResource.DrawableQueue, TextureResource.DrawableQueue?, (Int, Int)?) -> Void
     private var hdrSettingsProvider: (() -> HDRParams)? = nil
+    private let hdrVideoRoute: HDRVideoRoute?
 
     /// Format and frame info
     private var videoFormat: Int32 = 0
@@ -81,12 +82,14 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
     /// Store parameter set data for H.264 / HEVC
     private var parameterSetBuffers: [[UInt8]] = []
 
-    /// HDR metadata
-    private var masteringDisplayColorVolume: Data?
-    private var contentLightLevelInfo: Data?
-
-    /// Video format description, used when creating sample buffers
-    private var formatDesc: CMVideoFormatDescription?
+    // HDR mode notifications, keyframes and decoded frames arrive on different queues.
+    private let formatLock = NSLock()
+    private var hdrTags = HDRStreamTags()
+    private var currentFormat: CMVideoFormatDescription?
+    private var formatDesc: CMVideoFormatDescription? {
+        get { formatLock.withLock { currentFormat } }
+        set { formatLock.withLock { currentFormat = newValue } }
+    }
 
     /// Display link for pacing decode submissions
     private var displayLink: CADisplayLink?
@@ -116,7 +119,6 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
     private var imagePlaneVertexBuffer: MTLBuffer?
 
     private var hdrEnabled: Bool
-    private var hdrMetadata: SS_HDR_METADATA = SS_HDR_METADATA()
 
     private var enhancementsProvider: (() -> (Float, Float, Float))? = nil
 
@@ -164,6 +166,7 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         aspectRatio: Float,
         useFramePacing: Bool,
         enableHDR: Bool = false,
+        hdrVideoRoute: HDRVideoRoute? = nil,
         hdrSettingsProvider: (() -> HDRParams)? = nil,
         enhancementsProvider: (() -> (Float, Float, Float))? = nil,
         callbackToRender: @MainActor @escaping (TextureResource.DrawableQueue, TextureResource.DrawableQueue?, (Int, Int)?) -> Void
@@ -180,6 +183,7 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         streamAspectRatio = aspectRatio
         framePacing = useFramePacing
         hdrEnabled = enableHDR
+        self.hdrVideoRoute = enableHDR ? hdrVideoRoute : nil
         self.hdrSettingsProvider = hdrSettingsProvider
         self.enhancementsProvider = enhancementsProvider
         self.callbackToRender = callbackToRender
@@ -208,7 +212,7 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         status _: OSStatus,
         infoFlags _: VTDecodeInfoFlags,
         imageBuffer: CVImageBuffer?,
-        presentationTimeStamp _: CMTime,
+        presentationTimeStamp: CMTime,
         presentationDuration _: CMTime?
     ) {
         guard let imageBuffer = imageBuffer else { return }
@@ -217,11 +221,31 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         if inflightSemaphore.wait(timeout: .now()) != .success { return }
 
         autoreleasepool {
-            renderFrame(imageBuffer: imageBuffer)
+            renderFrame(imageBuffer: imageBuffer, time: presentationTimeStamp)
         }
     }
 
-    private func renderFrame(imageBuffer: CVImageBuffer) {
+    private func renderFrame(imageBuffer source: CVImageBuffer, time: CMTime) {
+        var hdrMetadata = SS_HDR_METADATA()
+        if hdrEnabled { _ = LiGetHdrMetadata(&hdrMetadata) }
+        let formatDesc = self.formatDesc
+        let liveTenBit = pixelFormatIs10Bit(CVPixelBufferGetPixelFormatType(source))
+        let liveColor = resolveVideoColor(source, format: formatDesc, hdr10Bit: hdrEnabled && liveTenBit)
+        let selection = hdrVideoRoute?.receive(HDRStreamSignal(
+            color: liveColor, tenBit: liveTenBit,
+            displayPeak: hdrMetadata.maxDisplayLuminance > 0 ? hdrMetadata.maxDisplayLuminance : nil
+        ))
+        let imageBuffer = selection?.chart ?? source
+        // The local chart is already tagged. Never inherit the game's HDR metadata on it.
+        let usingChart = selection?.chart != nil
+        if let video = selection?.video {
+            defer { inflightSemaphore.signal() }
+            if video.enqueue(imageBuffer, source: usingChart ? nil : formatDesc, time: time) {
+                noteFramePresented()
+            }
+            return
+        }
+
         guard
             let commandBuffer = commandQueue?.makeCommandBuffer(),
             let textureCache  = textureCache
@@ -238,13 +262,11 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         let planeCount = CVPixelBufferGetPlaneCount(imageBuffer)
 
         let is10Bit = pixelFormatIs10Bit(pf) ? UInt32(1) : 0
-        let color = resolveVideoColor(imageBuffer, format: formatDesc, hdr10Bit: hdrEnabled && is10Bit == 1)
+        let color = usingChart ? resolveVideoColor(imageBuffer, format: nil, hdr10Bit: true) : liveColor
         let isPQ = color.isPQ
         let primariesType = color.primariesType
         let matrixType = color.matrixType
         let isFullRange = pixelFormatIsFullRange(pf) ? UInt32(1) : 0
-
-        if hdrEnabled { updateHDRMetadata() }
 
         // --- Texture Format Selection ---
         // When HDR is off, use the same CV→Metal mapping as pre–HDR-overhaul builds (and as
@@ -391,8 +413,8 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
                 edrHeadroom:       edrHeadroom,
                 pad:               0,
                 alignPad:          .zero,
-                maxContentNits:    Float(hdrMetadata.maxContentLightLevel),
-                maxFrameAvgNits:   Float(hdrMetadata.maxFrameAverageLightLevel),
+                maxContentNits:    usingChart ? 0 : Float(hdrMetadata.maxContentLightLevel),
+                maxFrameAvgNits:   usingChart ? 0 : Float(hdrMetadata.maxFrameAverageLightLevel),
                 padHdrMeta:        .zero,
                 yuvMatrix:         yuvMatrix,
                 yuvOffset:         yuvOffset
@@ -862,8 +884,7 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         // Clear all decoder state
         formatDesc = nil
         parameterSetBuffers.removeAll()
-        masteringDisplayColorVolume = nil
-        contentLightLevelInfo = nil
+        formatLock.withLock { hdrTags = HDRStreamTags() }
         
         // Clear texture cache
         textureCache = nil
@@ -962,6 +983,7 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
                 VTDecompressionSessionCreate(allocator: kCFAllocatorDefault, formatDescription: formatDesc, decoderSpecification: decoderConfiguration as CFDictionary, imageBufferAttributes: attributes as CFDictionary, outputCallback: &decoderCallback, decompressionSessionOut: &session)
 
             } else {
+                self.formatDesc = nil
                 return DR_NEED_IDR
             }
         }
@@ -1000,12 +1022,6 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         dataPtr: UnsafeMutablePointer<UInt8>,
         length: Int32
     ) -> CMVideoFormatDescription? {
-        // Freed old formatDesc
-        if let old = formatDesc {
-            // CFRelease(old)
-            formatDesc = nil
-        }
-
         // If's H.264 or HEVC, gather parameter sets
         if (videoFormat & VIDEO_FORMAT_MASK_H264) != 0 {
             return createH264FormatDescription()
@@ -1061,12 +1077,13 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         }
 
         // Prepare metadata dictionary
-        var videoFormatParams = NSMutableDictionary()
+        let videoFormatParams = NSMutableDictionary()
+        let tags = formatLock.withLock { hdrTags }
 
-        if let contentLightLevelInfo = contentLightLevelInfo {
+        if let contentLightLevelInfo = tags.light {
             videoFormatParams.setObject(contentLightLevelInfo, forKey: kCMFormatDescriptionExtension_ContentLightLevelInfo as NSString)
         }
-        if let masteringDisplayColorVolume = masteringDisplayColorVolume {
+        if let masteringDisplayColorVolume = tags.mastering {
             videoFormatParams.setObject(masteringDisplayColorVolume, forKey: kCMFormatDescriptionExtension_MasteringDisplayColorVolume as NSString)
         }
 
@@ -1090,13 +1107,14 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
 
     /// Creates an AV1 `CMVideoFormatDescription` from the data for an IDR frame.
     private func createAV1FormatDescriptionForIDRFrame(_ frameData: Data) -> CMVideoFormatDescription? {
+        let tags = formatLock.withLock { hdrTags }
         do {
             return try frameData.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) -> CMVideoFormatDescription in
                 var mutableBuffer = UnsafeMutableBufferPointer<UInt8>(mutating: buffer.bindMemory(to: UInt8.self))
                 let fd = try CMVideoFormatDescriptionCreateFromAV1SequenceHeaderOBUWithAV1C(
                     mutableBuffer,
-                    masteringDisplayColorVolume: masteringDisplayColorVolume,
-                    contentLightLevelInfo: contentLightLevelInfo
+                    masteringDisplayColorVolume: tags.mastering,
+                    contentLightLevelInfo: tags.light
                 )
                 return fd as CMVideoFormatDescription
             }
@@ -1346,39 +1364,10 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
     // MARK: - HDR Mode
 
     func setHdrMode(_ enabled: Bool) {
-        var metadataChanged = false
-
-        // Mastering display color volume check
-        let displayMetadata = HDRParsingUtils.parseHDRDisplayMetadata(enabled)
-
-        if let displayMetadata = displayMetadata,
-           masteringDisplayColorVolume == nil ||
-           masteringDisplayColorVolume != displayMetadata
-        {
-            masteringDisplayColorVolume = displayMetadata
-            metadataChanged = true
-        } else if masteringDisplayColorVolume != nil {
-            masteringDisplayColorVolume = nil
-            metadataChanged = true
-        }
-
-        // Content light level info check
-        let lightMetadata = HDRParsingUtils.parseHDRLightMetadata(enabled)
-        if let lightMetadata = lightMetadata,
-           contentLightLevelInfo == nil ||
-           contentLightLevelInfo != lightMetadata
-        {
-            contentLightLevelInfo = lightMetadata
-            metadataChanged = true
-        } else if contentLightLevelInfo != nil {
-            contentLightLevelInfo = nil
-            metadataChanged = true
-        }
-
-        if metadataChanged {
-            updateHDRMetadata()
-            LiRequestIdrFrame()
-        }
+        let next = HDRStreamTags(mastering: HDRParsingUtils.parseHDRDisplayMetadata(enabled),
+                                 light: HDRParsingUtils.parseHDRLightMetadata(enabled))
+        let changed = formatLock.withLock { hdrTags.replaceIfChanged(next) }
+        if changed { LiRequestIdrFrame() }
     }
 
     /// Sync constants with `Shaders.metal` `chromaHaloRimFragment` / `Reactive1ChromosphereReach`.
@@ -1493,14 +1482,6 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         1, 1, 1, 0,
     ]
 
-    // Add new method to update HDR metadata
-    private func updateHDRMetadata() {
-        // Get HDR metadata from Moonlight
-        if !LiGetHdrMetadata(&hdrMetadata) {
-            print("Failed to fetch HDR metadata from Moonlight")
-        }
-    }
-    
     // Parse SMPTE ST 2086 mastering display color volume metadata
     private func parseMasteringDisplayColorVolume(_ data: Data) {
         // Data should be 24 bytes

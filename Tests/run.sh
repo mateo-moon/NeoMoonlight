@@ -7,6 +7,11 @@ trap 'rm -rf "$work"' EXIT
 xcrun swiftc "Moonlight Vision/VideoColor.swift" Tests/VideoColorTests.swift Tests/ReferenceHDRTests.swift -o "$work/color"
 "$work/color"
 
+xcrun swiftc -target "$(uname -m)-apple-macos15.0" "Moonlight Vision/VideoColor.swift" \
+    "Moonlight Vision/HDRVideoOutput.swift" "Moonlight Vision/HDRTestChart.swift" \
+    Tests/HDRComparisonTests.swift -o "$work/hdr-comparison"
+"$work/hdr-comparison"
+
 # Use the test doubles declared in HostStateTests.m instead of importing UIKit.
 touch "$work/Moonlight-Swift.h" "$work/DataManager.h" "$work/Utils.h"
 xcrun clang -fobjc-arc -framework Foundation -I"$work" -ILimelight/Network \

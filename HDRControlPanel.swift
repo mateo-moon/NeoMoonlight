@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import RealityKit
 
 struct HDRControlPanel: View {
     @ObservedObject var settings: HDRSettings
@@ -16,6 +17,7 @@ struct HDRControlPanel: View {
     var attachmentLayoutScale: CGFloat = 0.6
     /// When `true` and Reference HDR is on: grading sliders keep full layout but lose orange accent and do not accept drags (flat and curved pass this).
     var dimInactiveGradingControlsWhenReferenceHDR: Bool = false
+    var comparison: HDRComparison? = nil
     /// Curved stream uses this to pause screen gestures while the preset rename field is focused.
     var onRenamingActiveChanged: ((Bool) -> Void)? = nil
 
@@ -32,16 +34,18 @@ struct HDRControlPanel: View {
 
     private let presetPillWidth: CGFloat = 140
 
+    private var comparing: Bool { settings.referenceHDR && comparison != nil }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
 
             // Header
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Enhanced HDR")
+                    Text(comparing ? "Reference HDR" : "Enhanced HDR")
                         .font(.system(size: 24, weight: .bold))
                         .foregroundColor(.white)
-                    Text("Fine-tune color and exposure")
+                    Text(comparing ? "Compare renderers for this stream" : "Fine-tune color and exposure")
                         .font(.system(size: 13))
                         .foregroundColor(.white)
                 }
@@ -59,24 +63,10 @@ struct HDRControlPanel: View {
 
             dividerLine
 
-            // Display Quality
-            VStack(alignment: .leading, spacing: 18) {
-                sectionLabel("Display Quality")
-
-                HDRSlider(title: "Brightness", value: $settings.brightness, range: 0.5...2.0, defaultValue: HDRPlatoDefaults.brightness, icon: "sun.max.fill", brandOrange: brandOrange, neutralChrome: referenceHDRNeutralGradingSliderChrome)
-                HDRSlider(title: "Contrast", value: $settings.contrast, range: 0.5...2.0, defaultValue: HDRPlatoDefaults.contrast, icon: "circle.lefthalf.filled", brandOrange: brandOrange, neutralChrome: referenceHDRNeutralGradingSliderChrome)
-                Text("Values below 1.0 brighten dark areas toward mid-tones.")
-                    .font(.system(size: 10))
-                    .foregroundColor(.white)
-                HDRSlider(title: "Saturation", value: $settings.saturation, range: 0.0...2.0, defaultValue: HDRPlatoDefaults.saturation, icon: "paintpalette.fill", brandOrange: brandOrange, neutralChrome: referenceHDRNeutralGradingSliderChrome)
-            }
-
-            dividerLine
-
-            // Exposure
-            VStack(alignment: .leading, spacing: 18) {
-                sectionLabel("Exposure")
-                HDRSlider(title: "Exposure", value: $settings.pqExposure, range: 0.5...2.0, defaultValue: HDRPlatoDefaults.pqExposure, icon: "dial.medium.fill", brandOrange: brandOrange, neutralChrome: referenceHDRNeutralGradingSliderChrome)
+            if let comparison, settings.referenceHDR {
+                HDRComparisonControls(comparison: comparison)
+            } else {
+                gradingControls
             }
 
             dividerLine
@@ -98,73 +88,8 @@ struct HDRControlPanel: View {
                 .foregroundStyle(.white)
             }
 
-            dividerLine
-
-            // HDR Presets (flat + curved Enhanced HDR only)
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    sectionLabel("HDR Presets")
-                    Spacer()
-                    if renamingSlot == nil {
-                        Button {
-                            beginRenaming(slot: settings.activePresetSlot)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "pencil")
-                                    .font(.system(size: 14, weight: .medium))
-                                Text("Edit")
-                                    .font(.system(size: 13, weight: .medium))
-                            }
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 8)
-                            .frame(height: 32)
-                        }
-                        .buttonStyle(.plain)
-                        .neoMenuItemGazeHighlight(.roundedRect(cornerRadius: 8))
-                        .accessibilityLabel("Edit preset name")
-                    }
-                }
-
-                Text("Applies to Enhanced HDR sliders")
-                    .font(.system(size: 11))
-                    .foregroundColor(.white)
-
-                if let slot = renamingSlot {
-                    hdrPresetRenameInline(slot: slot)
-                } else {
-                    HStack(spacing: 12) {
-                        ForEach(HDRPresetSlot.allCases, id: \.rawValue) { slot in
-                            hdrPresetPill(slot: slot.rawValue)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-            }
-
-            if renamingSlot == nil {
-                dividerLine
-
-                // Reset current preset
-                HStack {
-                    Spacer()
-                    Button {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) { settings.reset() }
-                    } label: {
-                        Label("Reset current preset", systemImage: "arrow.counterclockwise")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .stroke(Color.white.opacity(0.2), lineWidth: 1)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .neoMenuItemGazeHighlight(.roundedRect(cornerRadius: 10))
-                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    Spacer()
-                }
+            if !comparing {
+                presetControls
             }
         }
         .padding(32)
@@ -183,7 +108,103 @@ struct HDRControlPanel: View {
             onRenamingActiveChanged?(newSlot != nil)
         }
         .onDisappear {
+            comparison?.setChart(false)
             onRenamingActiveChanged?(false)
+        }
+    }
+
+    @ViewBuilder
+    private var gradingControls: some View {
+        // Display Quality
+        VStack(alignment: .leading, spacing: 18) {
+            sectionLabel("Display Quality")
+
+            HDRSlider(title: "Brightness", value: $settings.brightness, range: 0.5...2.0, defaultValue: HDRPlatoDefaults.brightness, icon: "sun.max.fill", brandOrange: brandOrange, neutralChrome: referenceHDRNeutralGradingSliderChrome)
+            HDRSlider(title: "Contrast", value: $settings.contrast, range: 0.5...2.0, defaultValue: HDRPlatoDefaults.contrast, icon: "circle.lefthalf.filled", brandOrange: brandOrange, neutralChrome: referenceHDRNeutralGradingSliderChrome)
+            Text("Values below 1.0 brighten dark areas toward mid-tones.")
+                .font(.system(size: 10))
+                .foregroundColor(.white)
+            HDRSlider(title: "Saturation", value: $settings.saturation, range: 0.0...2.0, defaultValue: HDRPlatoDefaults.saturation, icon: "paintpalette.fill", brandOrange: brandOrange, neutralChrome: referenceHDRNeutralGradingSliderChrome)
+        }
+
+        dividerLine
+
+        // Exposure
+        VStack(alignment: .leading, spacing: 18) {
+            sectionLabel("Exposure")
+            HDRSlider(title: "Exposure", value: $settings.pqExposure, range: 0.5...2.0, defaultValue: HDRPlatoDefaults.pqExposure, icon: "dial.medium.fill", brandOrange: brandOrange, neutralChrome: referenceHDRNeutralGradingSliderChrome)
+        }
+    }
+
+    @ViewBuilder
+    private var presetControls: some View {
+        dividerLine
+
+        // HDR Presets (flat + curved Enhanced HDR only)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                sectionLabel("HDR Presets")
+                Spacer()
+                if renamingSlot == nil {
+                    Button {
+                        beginRenaming(slot: settings.activePresetSlot)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 14, weight: .medium))
+                            Text("Edit")
+                                .font(.system(size: 13, weight: .medium))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 8)
+                        .frame(height: 32)
+                    }
+                    .buttonStyle(.plain)
+                    .neoMenuItemGazeHighlight(.roundedRect(cornerRadius: 8))
+                    .accessibilityLabel("Edit preset name")
+                }
+            }
+
+            Text("Applies to Enhanced HDR sliders")
+                .font(.system(size: 11))
+                .foregroundColor(.white)
+
+            if let slot = renamingSlot {
+                hdrPresetRenameInline(slot: slot)
+            } else {
+                HStack(spacing: 12) {
+                    ForEach(HDRPresetSlot.allCases, id: \.rawValue) { slot in
+                        hdrPresetPill(slot: slot.rawValue)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
+        }
+
+        if renamingSlot == nil {
+            dividerLine
+
+            // Reset current preset
+            HStack {
+                Spacer()
+                Button {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) { settings.reset() }
+                } label: {
+                    Label("Reset current preset", systemImage: "arrow.counterclockwise")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(Color.white.opacity(0.2), lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+                .neoMenuItemGazeHighlight(.roundedRect(cornerRadius: 10))
+                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                Spacer()
+            }
         }
     }
 
@@ -407,4 +428,93 @@ struct HDRSlider: View {
     @StateObject var settings = HDRSettings()
     return HDRControlPanel(settings: settings, isPresented: $isPresented)
         .padding()
+}
+
+/// A session-only A/B switch. One VideoMaterial owns one renderer for as long
+/// as Apple Video is selected, including when the curved mesh is rebuilt.
+@MainActor
+final class HDRComparison: ObservableObject {
+    let route = HDRVideoRoute()
+    private var selection = HDRVideoRoute.Selection()
+    private(set) var material: VideoMaterial?
+    @Published private(set) var usesApple = false
+    @Published private(set) var showsChart = false
+    @Published private(set) var message: String?
+
+    func setApple(_ enabled: Bool) {
+        guard enabled != usesApple else { return }
+        message = nil
+        if enabled {
+            let video = HDRVideoOutput { [weak self] failed in
+                DispatchQueue.main.async {
+                    guard let self, self.selection.video === failed else { return }
+                    self.setApple(false)
+                    self.message = "Apple Video stalled. Neo resumed automatically."
+                }
+            }
+            material = VideoMaterial(videoRenderer: video.renderer)
+            selection.video = video
+        } else {
+            selection.video = nil
+            material = nil
+        }
+        route.select(selection)
+        usesApple = enabled
+    }
+
+    func setChart(_ enabled: Bool) {
+        guard enabled != showsChart else { return }
+        selection.chart = enabled ? HDRTestChart.make() : nil
+        if enabled && selection.chart == nil {
+            message = "Couldn’t create the HDR test chart."
+            return
+        }
+        route.select(selection)
+        showsChart = enabled
+    }
+
+    func reset() {
+        setChart(false)
+        setApple(false)
+        message = nil
+    }
+}
+
+private struct HDRComparisonControls: View {
+    @ObservedObject var comparison: HDRComparison
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Picker("HDR renderer", selection: Binding(get: { comparison.usesApple }, set: comparison.setApple)) {
+                Text("Neo").tag(false)
+                Text("Apple Video").tag(true)
+            }
+            .pickerStyle(.segmented)
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                Text(signalDescription)
+                    .font(.system(size: 13, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Toggle(isOn: Binding(get: { comparison.showsChart }, set: comparison.setChart)) {
+                Text("HDR test chart")
+            }
+            Text(comparison.showsChart
+                 ? "Compare the dark steps and bright whites. Close the panel to return to the live stream."
+                 : "The chart replaces live video locally. Pause the game first. Input stays active.")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let message = comparison.message {
+                Text(message).font(.footnote).foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private var signalDescription: String {
+        guard let signal = comparison.route.liveSignal else { return "Waiting for video…" }
+        var values = ["Live", signal.tenBit ? "10-bit" : "8-bit", signal.color.isPQ ? "PQ" : "Non-PQ"]
+        if signal.color.primariesType == 1 { values.append("BT.2020") }
+        values.append(signal.displayPeak.map { "Host peak \($0) nits" } ?? "Host peak unavailable")
+        return values.joined(separator: "  ·  ")
+    }
 }

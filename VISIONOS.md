@@ -23,6 +23,15 @@ xcodebuild -project Moonlight.xcodeproj -scheme 'Moonlight XrOS' \
 
 Both Debug and Release recover missing video packets using forward error correction (FEC). To test the recovery algorithm with simulated losses, define `LC_ENABLE_FEC_VALIDATION` in the `moonlight-common` Debug target. This test makes complete video blocks wait for extra parity packets and can saturate the receive thread at high bitrates.
 
+## Compare HDR brightness on the curved 2D screen
+
+1. Start an HDR stream. Pause the game and open **HDR**. Turn on **Reference HDR** if needed. The live readout reports the decoded signal and the host display peak when the server supplies it. That peak describes the Windows display. It does not measure the headset.
+2. Enable **HDR test chart**. The client generates a 10-bit PQ chart locally. The top row covers 0–20 nits and the bottom row covers 80–1,000 nits. Labels are source levels. The game still receives input.
+3. Switch between **Neo** and **Apple Video** while keeping the environment and screen size fixed. Compare the first visible dark step, the brightness of 203, and whether 400, 600 and 1,000 remain distinct. This checks the client without relying on the game, capture or encoder.
+4. Close the panel to resume live video with the selected renderer. Compare the same paused scene. If only the stream looks wrong, check the source HDR calibration, virtual display and capture settings before changing the client.
+
+Neo remains the default. Apple Video uses RealityKit's `VideoMaterial` and `AVSampleBufferVideoRenderer` with the same decoded frames. It skips Neo's Metal pass, including reactive lighting updates. Switching out of curved 2D Reference HDR or ending the stream resets the comparison. The Mac tests check the chart codes, renderer binding, frame metadata and switching back.
+
 ## Check the changes on the headset
 
 * **Curved HDR.** Start a standard 2D HDR stream. For a fresh install the curved view defaults to **HDR → Accuracy → Reference HDR**. Previously saved choices take priority. Compare a neutral ramp, skin tones and saturated highlights against Moonlight XrOS with the same host display, codec and scene. Reference mode decodes PQ to linear Display P3 with 203 nits at reference white. It skips Neo's extra grading and RealityKit's post-process tone map for this screen. Turn Reference HDR off to use the original panel and filters.
