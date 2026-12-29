@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-xcrun swiftc "Moonlight Vision/VideoColor.swift" Tests/VideoColorTests.swift -o "$work/color"
+xcrun swiftc "Moonlight Vision/VideoColor.swift" Tests/VideoColorTests.swift Tests/ReferenceHDRTests.swift -o "$work/color"
 "$work/color"
 
 # Use the test doubles declared in HostStateTests.m instead of importing UIKit.

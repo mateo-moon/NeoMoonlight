@@ -137,11 +137,11 @@ constant float3x3 BT709_TO_DISPLAYP3 = float3x3(
     float3(0.00000,  0.00000,  0.91052)
 );
 
-// BT.2020 linear → Display P3 linear
+// Linear BT.2020 → XYZ D65 → linear Display P3. Metal takes columns.
 constant float3x3 BT2020_TO_DISPLAYP3 = float3x3(
-    float3( 1.22494, -0.04206, -0.01964),
-    float3(-0.22494,  1.04206, -0.07864),
-    float3( 0.00000,  0.00000,  1.09827)
+    float3( 1.34357825, -0.06529745,  0.00282179),
+    float3(-0.28217967,  1.07578792, -0.01959849),
+    float3(-0.06139858, -0.01049046,  1.01677671)
 );
 
 // SMPTE-C (BT.601) linear → BT.709 linear

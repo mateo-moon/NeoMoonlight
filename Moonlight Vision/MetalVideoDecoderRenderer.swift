@@ -1121,49 +1121,11 @@ extension MetalVideoDecoderRenderer: MTKViewDelegate {
         }
         
         // 7. BUFFER 0: ShaderHDRParams — must match Metal struct exactly
-        var isPQ = false
-        if let tfVal = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nil) as? String {
-            isPQ = (tfVal == "SMPTE_ST_2084_PQ")
-        }
-        if !isPQ, let fd = formatDesc,
-           let tfAny = CMFormatDescriptionGetExtension(fd, extensionKey: kCMFormatDescriptionExtension_TransferFunction) {
-            if let s = tfAny as? String {
-                isPQ = (s == "SMPTE_ST_2084_PQ")
-            } else if CFGetTypeID(tfAny) == CFStringGetTypeID() {
-                isPQ = CFEqual(tfAny as! CFString, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)
-            }
-        }
-
-        var primariesFromAttachment = false
-        var primariesType: UInt32 = 0  // 0=709, 1=2020, 2=SMPTE-C
-        if let primVal = CVBufferCopyAttachment(pb, kCVImageBufferColorPrimariesKey, nil) as? String {
-            primariesFromAttachment = true
-            if primVal == "ITU_R_2020"  { primariesType = 1 }
-            else if primVal == "SMPTE_C" { primariesType = 2 }
-        } else {
-            primariesType = (hdrEnabled && uikitPixelFormatIs10Bit(pixelFormat) && isPQ) ? 1 : 0
-        }
-
-        var matrixFromAttachment = false
-        var matrixType: UInt32 = 0  // 0=709, 1=2020, 2=601
-        if let mtxVal = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil) as? String {
-            matrixFromAttachment = true
-            if mtxVal == "ITU_R_2020"   { matrixType = 1 }
-            else if mtxVal == "ITU_R_601_4" { matrixType = 2 }
-        } else {
-            matrixType = (hdrEnabled && uikitPixelFormatIs10Bit(pixelFormat) && isPQ) ? 1 : 0
-        }
-
-        if isPQ && hdrEnabled && !matrixFromAttachment && !primariesFromAttachment {
-            isPQ = false
-            matrixType = 0
-            primariesType = 0
-        }
-        if isPQ && primariesFromAttachment && matrixFromAttachment && primariesType == 0 && matrixType == 0 {
-            isPQ = false
-        }
-
-        let is10BitBool:     Bool = uikitPixelFormatIs10Bit(pixelFormat)
+        let is10BitBool = uikitPixelFormatIs10Bit(pixelFormat)
+        let color = resolveVideoColor(pb, format: formatDesc, hdr10Bit: hdrEnabled && is10BitBool)
+        let isPQ = color.isPQ
+        let primariesType = color.primariesType
+        let matrixType = color.matrixType
         let isFullRangeBool: Bool = uikitPixelFormatIsFullRange(pixelFormat)
 
         let edrHeadroom: Float = {

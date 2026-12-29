@@ -25,19 +25,6 @@ let kCVPixelBufferYCbCrMatrixKey = "YCbCrMatrix" as CFString
 let kCVPixelBufferColorPrimariesKey = "ColorPrimaries" as CFString
 let kCVPixelBufferTransferFunctionKey = "TransferFunction" as CFString
 
-struct HDRParams {
-    var boost: Float
-    var contrast: Float
-    var saturation: Float
-    var brightness: Float
-    var pqExposure: Float  // PQ-only exposure trim; 1.0 = neutral
-    var mode: Int32
-    /// Matches FullHDRParams.hdrGradeFlags in Shaders.metal.
-    static let reference: UInt32 = 1
-    static let linearEDR: UInt32 = 2
-    var hdrGradeFlags: UInt32 = 0
-}
-
 /// ChromaHalo / Chromosphere: halo drawable / RealityKit texture size is full frame `>> mipShift`.
 /// Rim pass samples **mip 0**; a **separable 13-tap blur** on the halo buffer spreads that into a smooth wash (GPU-heavy, quality-first).
 enum ChromaHaloDownsample {
@@ -49,42 +36,6 @@ private let chromaHaloSourceMipLevel = 0
 
 /// Multiplies halo texel step in separable blur (wider bleed ≈ Ambilight wall wash).
 private let chromaHaloAmbilightBlurSpread: Float = 1.45
-
-private struct ColorEnhancementUniforms {
-    var saturation: Float
-    var contrast: Float
-    var warmth: Float
-    var padding1: Float
-}
-
-// Must match ShaderHDRParams in Shaders.metal exactly (field order + alignment).
-// Metal float3x3 is stored as 3 × float4 columns (48 bytes); float3 is 16 bytes (padded).
-private struct ShaderHDRParams {
-    var isPQ:           UInt32         // 1 = PQ/HDR path, 0 = SDR / extended
-    var primariesType: UInt32         // 0=709/P3, 1=2020, 2=SMPTE-C (gamut selector)
-    var extendedScene: UInt32        // 1 = Moonlight HDR + non-PQ (matches `Shaders.metal` ShaderHDRParams.extendedScene)
-    var reserved0:      UInt32 = 0
-    var edrHeadroom:    Float          // Tone map ceiling (2.0 on visionOS)
-    var pad:            Float = 0
-    var alignPad:       SIMD2<Float> = .zero
-    /// Sunshine maxCLL / maxFALL (nits); 0 = omit CLL-driven shoulder (see `Shaders.metal` hdrUchimuraShoulderP).
-    var maxContentNits: Float = 0
-    var maxFrameAvgNits: Float = 0
-    var padHdrMeta:     SIMD2<Float> = .zero
-    var yuvMatrix:      simd_float3x3  // Precomputed YUV→RGB matrix (CPU-selected)
-    var yuvOffset:      simd_float3    // Subtract before matrix multiply
-}
-
-// Must match FullHDRParams in Shaders.metal exactly.
-private struct ShaderFullHDRParams {
-    var boost:       Float
-    var contrast:    Float
-    var saturation:  Float
-    var brightness:  Float
-    var pqExposure:  Float
-    var mode:        Int32
-    var hdrGradeFlags: UInt32
-}
 
 /// Buffer 0 for TestFlight SDR fragments (`copyFragmentShaderHDR_EDR` / `_HEVC_EDR`) — matches `LegacySDRFrameParams` in Shaders.metal.
 private struct LegacySDRFrameParams {
@@ -102,13 +53,6 @@ private struct LegacySDRFullParams {
     var brightness: Float
     var mode: Int32
 }
-
-let kCVImageBufferYCbCrMatrix_ITU_R_2020 = "ITU_R_2020" as CFString
-let kCVImageBufferColorPrimaries_ITU_R_2020 = "ITU_R_2020" as CFString
-let kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ = "SMPTE_ST_2084_PQ" as CFString
-
-let kCVImageBufferColorPrimaries_ITU_R_709_2 = "ITU_R_709_2" as CFString
-let kCVImageBufferYCbCrMatrix_ITU_R_709_2 = "ITU_R_709_2" as CFString
 
 // MARK: - VideoDecoderRenderer
 
@@ -293,63 +237,11 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         let pf         = CVPixelBufferGetPixelFormatType(imageBuffer)
         let planeCount = CVPixelBufferGetPlaneCount(imageBuffer)
 
-        // --- PQ detection (ST.2084) ---
-        // 1) Prefer attachment on the decoded pixel buffer.
-        // 2) Else use transfer from CMVideoFormatDescription (must match AV1 sequence header — see AV1Parser tcMap).
-        //    VideoToolbox often omits kCVImageBufferTransferFunctionKey on the buffer even when the format desc is correct.
-        var isPQ = false
-        if let tfVal = CVBufferGetAttachment(imageBuffer, kCVImageBufferTransferFunctionKey, nil)?.takeUnretainedValue(),
-           CFGetTypeID(tfVal) == CFStringGetTypeID() {
-            isPQ = CFEqual(tfVal as! CFString, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)
-        }
-        if !isPQ, let fd = formatDesc,
-           let tfAny = CMFormatDescriptionGetExtension(fd, extensionKey: kCMFormatDescriptionExtension_TransferFunction) {
-            if CFGetTypeID(tfAny) == CFStringGetTypeID() {
-                isPQ = CFEqual(tfAny as! CFString, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)
-            }
-        }
-
-        // --- Primaries Detection ---
-        var primariesFromAttachment = false
-        var primariesType: UInt32 = 0  // 0=709, 1=2020, 2=SMPTE-C
-        if let primVal = CVBufferGetAttachment(imageBuffer, kCVImageBufferColorPrimariesKey, nil)?.takeUnretainedValue(),
-           CFGetTypeID(primVal) == CFStringGetTypeID() {
-            primariesFromAttachment = true
-            let prim = primVal as! CFString
-            if      CFEqual(prim, kCVImageBufferColorPrimaries_ITU_R_2020)  { primariesType = 1 }
-            else if CFEqual(prim, "SMPTE_C" as CFString)                    { primariesType = 2 }
-            // else stays 0 (BT.709)
-        } else {
-            // Infer BT.2020 only for PQ HDR without tags; 10‑bit SDR without primaries stays 709 (avoids green cast).
-            primariesType = (hdrEnabled && pixelFormatIs10Bit(pf) && isPQ) ? 1 : 0
-        }
-
-        // --- Matrix Detection ---
-        var matrixFromAttachment = false
-        var matrixType: UInt32 = 0  // 0=709, 1=2020, 2=601
-        if let mtxVal = CVBufferGetAttachment(imageBuffer, kCVImageBufferYCbCrMatrixKey, nil)?.takeUnretainedValue(),
-           CFGetTypeID(mtxVal) == CFStringGetTypeID() {
-            matrixFromAttachment = true
-            let mtx = mtxVal as! CFString
-            if      CFEqual(mtx, kCVImageBufferYCbCrMatrix_ITU_R_2020)  { matrixType = 1 }
-            else if CFEqual(mtx, "ITU_R_601_4" as CFString)             { matrixType = 2 }
-            // else stays 0 (BT.709)
-        } else {
-            matrixType = (hdrEnabled && pixelFormatIs10Bit(pf) && isPQ) ? 1 : 0
-        }
-
-        // PQ tag but no colorimetry attachments is common for Windows HDR desktop in Moonlight — treat as non-PQ.
-        if isPQ && hdrEnabled && !matrixFromAttachment && !primariesFromAttachment {
-            isPQ = false
-            matrixType = 0
-            primariesType = 0
-        }
-        // PQ with explicit BT.709 primaries + 709 matrix is usually SDR-in-HDR container, not PQ code values.
-        if isPQ && primariesFromAttachment && matrixFromAttachment && primariesType == 0 && matrixType == 0 {
-            isPQ = false
-        }
-
-        let is10Bit    = pixelFormatIs10Bit(pf)    ? UInt32(1) : 0
+        let is10Bit = pixelFormatIs10Bit(pf) ? UInt32(1) : 0
+        let color = resolveVideoColor(imageBuffer, format: formatDesc, hdr10Bit: hdrEnabled && is10Bit == 1)
+        let isPQ = color.isPQ
+        let primariesType = color.primariesType
+        let matrixType = color.matrixType
         let isFullRange = pixelFormatIsFullRange(pf) ? UInt32(1) : 0
 
         if hdrEnabled { updateHDRMetadata() }

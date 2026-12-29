@@ -12,7 +12,7 @@ The device build uses the arm64 [SDL2](https://github.com/RikuKunMS2/moonlight-i
 
 ## Check the changes on a Mac
 
-Run these commands from the repository root with Xcode selected. The tests cover color samples, simulated host responses, and video packet delivery with and without packet loss. The build targets a generic device and skips signing.
+Run these commands from the repository root with Xcode selected. The tests cover color tags on AV1 streams and decoded frames, Y′CbCr conversion, simulated host responses, and video packet delivery with and without packet loss. On a Mac with Metal access, the shader test renders eight HDR10 samples through the curved screen's Reference HDR pipeline and compares the output with linear Display P3 values. The test reports a skip when Metal is unavailable. The build targets a generic device and skips signing.
 
 ```sh
 Tests/run.sh
