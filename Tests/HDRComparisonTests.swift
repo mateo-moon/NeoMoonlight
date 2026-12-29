@@ -52,6 +52,7 @@ enum HDRComparisonTests {
         _ = samples.make(frame, source: format, time: pts)
         precondition(!resolveVideoColor(frame, format: nil, hdr10Bit: true).isPQ)
         print("PASS Repeated HDR metadata, frame overrides, SDR transition and immediate zero-copy samples")
+        try testVideoGlow()
 
         guard MTLCreateSystemDefaultDevice() != nil else {
             print("SKIP HDR chart and video material (Metal unavailable)")
@@ -87,7 +88,13 @@ enum HDRComparisonTests {
         first.restoreRenderer(forReferenceHDR2D: true)
         let initialVideo = first.route.receive(signal).video!
         precondition(first.usesApple && first.material?.videoRenderer === initialVideo.renderer)
+        precondition(first.route.receive(signal).glow == nil)
+        let glow = first.configureGlow(scale: 1.55)
+        precondition(glow != nil && first.configureGlow(scale: 2.08) === glow)
+        precondition(first.route.receive(signal).glowScale == 2.08)
+        precondition(first.configureGlow(scale: nil) == nil && first.route.receive(signal).glow == nil)
         first.setChart(true)
+        precondition(first.configureGlow(scale: 1.55) == nil)
         first.restoreRenderer(forReferenceHDR2D: true)
         let reconnected = first.route.receive(signal)
         precondition(!first.showsChart && reconnected.chart == nil)
@@ -100,11 +107,14 @@ enum HDRComparisonTests {
         let next = HDRComparison(defaults: defaults)
         next.restoreRenderer(forReferenceHDR2D: true)
         precondition(!next.usesApple && next.route.receive(signal).video == nil)
+        precondition(next.configureGlow(scale: 1.55) == nil)
         next.chooseApple(true)
         next.restoreRenderer(forReferenceHDR2D: false)
         precondition(!next.usesApple && next.material == nil)
         next.restoreRenderer(forReferenceHDR2D: true)
+        precondition(next.configureGlow(scale: 1.55) != nil)
         next.handleFailure(next.route.receive(signal).video!)
+        precondition(next.route.receive(signal).glow == nil)
         precondition(!next.usesApple && next.message != nil && next.route.receive(signal).video == nil)
         next.reset()
 

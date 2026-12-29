@@ -9,7 +9,8 @@ xcrun swiftc "Moonlight Vision/VideoColor.swift" Tests/VideoColorTests.swift Tes
 
 xcrun swiftc -target "$(uname -m)-apple-macos15.0" "Moonlight Vision/VideoColor.swift" \
     "Moonlight Vision/HDRVideoOutput.swift" "Moonlight Vision/HDRTestChart.swift" \
-    Tests/HDRComparisonTests.swift -o "$work/hdr-comparison"
+    "Moonlight Vision/AppleVideoGlow.swift" "Moonlight Vision/Reactive1ChromosphereReach.swift" \
+    Tests/HDRComparisonTests.swift Tests/AppleVideoGlowTests.swift -o "$work/hdr-comparison"
 "$work/hdr-comparison"
 
 # Use the test doubles declared in HostStateTests.m instead of importing UIKit.

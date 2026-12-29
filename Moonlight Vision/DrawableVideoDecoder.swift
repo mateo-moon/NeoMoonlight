@@ -238,10 +238,13 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         let imageBuffer = selection?.chart ?? source
         // The local chart is already tagged. Never inherit the game's HDR metadata on it.
         let usingChart = selection?.chart != nil
-        if let video = selection?.video {
+        if let selection, let video = selection.video {
             defer { inflightSemaphore.signal() }
             if video.enqueue(imageBuffer, source: usingChart ? nil : formatDesc, time: time) {
                 noteFramePresented()
+                if !usingChart {
+                    selection.glow?.offer(source, color: liveColor, scale: selection.glowScale)
+                }
             }
             return
         }

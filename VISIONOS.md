@@ -32,7 +32,15 @@ Both Debug and Release recover missing video packets using forward error correct
 
 Curved 2D Reference HDR starts with **Apple Video** unless you have selected **Neo**. The app remembers your choice across streams and restarts. Other display modes leave that preference intact. Every connection starts with live video and the test chart off. If Apple Video stalls, Neo takes over and the next connection tries the saved renderer again.
 
-Apple Video uses RealityKit's `VideoMaterial` and `AVSampleBufferVideoRenderer` with the same decoded frames. It skips Neo's Metal pass, including reactive lighting updates. The Mac tests check chart codes, renderer binding, frame metadata, saved preferences, reconnects and fallback.
+Apple Video uses RealityKit's `VideoMaterial` and `AVSampleBufferVideoRenderer` with the same decoded frames. It skips Neo's full-screen Metal pass. The Mac tests check chart codes, renderer binding, frame metadata, saved preferences, reconnects and fallback.
+
+## Reactive lighting with Apple Video
+
+Select **Lighting → Reactive** on the curved 2D screen. Tap Reactive again to cycle through Standard, Wide, Expanded and Maximum. The HDR test chart temporarily hides the glow. The separate Starfield preset is unchanged.
+
+Apple Video presents each frame first. A background worker samples four edge strips from selected decoded frames and paints a 192 × 108 texture behind the screen. It accepts one lighting update at a time and skips new work while busy. The lighting limit is 20 updates per second at normal temperature, 10 at fair, 5 at serious and zero at critical. These limits apply only to lighting.
+
+Run `NEO_GLOW_BENCHMARK=1 Tests/run.sh` to time the two lighting passes with synthetic 4K HDR10 frames on a Mac. These timings exclude scene composition and video playback. On the headset, compare the same live scene with Reactive off and on, watching frame pacing and checking that the colors follow the corresponding edges.
 
 ## Check the changes on the headset
 

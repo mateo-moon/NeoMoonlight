@@ -1494,6 +1494,12 @@ struct _CurvedDisplayStreamView: View {
             }
             .onChange(of: hdrComparison.usesApple) { _, _ in
                 updateScreenMaterial()
+                if usesChromosphereHaloPipeline && firstFrameReceived && !hasPerformedTeardown {
+                    replaceChromosphereMeshWithDisplayCurve(effectiveCurveMagnitude)
+                }
+                updateChromosphereMesh()
+            }
+            .onChange(of: hdrComparison.showsChart) { _, _ in
                 updateChromosphereMesh()
             }
 
@@ -3351,6 +3357,7 @@ struct _CurvedDisplayStreamView: View {
                 onReactive1TapCycle: {
                     Reactive1ChromosphereReach.advanceWrappedAndSave()
                     applySavedReactive1ReachToChromospherePipeline()
+                    updateChromosphereMesh()
                 }
             )
             .allowsHitTesting(true)
@@ -6599,7 +6606,6 @@ struct _CurvedDisplayStreamView: View {
         headStorage.dimmerDome?.isEnabled = (dimLevel == 1)
         headStorage.dimmerDomePurple?.isEnabled = (dimLevel >= 2 && dimLevel <= 14 && dimLevel != 2)
 
-        chromosphereMeshEntity?.isEnabled = (dimLevel == 2) && firstFrameReceived
         updateChromosphereMesh()
 
         // Enable particles for Starfield (dimLevel 12) only
@@ -8165,9 +8171,9 @@ struct _CurvedDisplayStreamView: View {
 
     private func makeChromosphereMesh(curveMagnitude: Float) throws -> MeshResource {
         let haloScale = videoDecoder?.chromaHaloScale ?? 1.55
-        // Match main curved panel tessellation (see `setupRealityView` screen mesh). Symmetric grid avoids
-        // uneven UV density vs the halo texture that made the shell read as a rectangular “LED matrix”.
-        let res: (UInt32, UInt32) = (256, 256)
+        // The soft Apple Video glow bends horizontally. Keep enough vertical
+        // segments for the rounded corners without duplicating the video mesh.
+        let res: (UInt32, UInt32) = hdrComparison.usesApple ? (96, 32) : (256, 256)
         return try generateCurvedRoundedPlane(
             width: CURVED_MAX_WIDTH_METERS * haloScale,
             aspectRatio: screenAspect,
@@ -8201,33 +8207,31 @@ struct _CurvedDisplayStreamView: View {
     private func updateChromosphereMesh() {
         guard let decoder = videoDecoder else { return }
 
-        let pipelineActive = usesChromosphereHaloPipeline && !hdrComparison.usesApple
-        decoder.chromaHaloIntensity = pipelineActive ? 1.0 : 0.0
+        let visible = usesChromosphereHaloPipeline && firstFrameReceived
+            && !hasPerformedTeardown && !hdrComparison.showsChart
+        decoder.chromaHaloIntensity = visible && !hdrComparison.usesApple ? 1.0 : 0.0
 
         if dimLevel == 2 {
             let idx = Reactive1ChromosphereReach.clampedSavedIndex()
             decoder.chromaHaloScale = Reactive1ChromosphereReach.haloScale(forIndex: idx)
         }
 
-        guard let tex = chromosphereTexture else { return }
-
-        if let shell = chromosphereMeshEntity ?? headStorage.chromosphereHaloEntity {
-            applyChromosphereMaterial(
-                to: shell,
-                texture: tex,
-                visible: pipelineActive && firstFrameReceived
-            )
+        let glow = hdrComparison.configureGlow(scale: visible ? decoder.chromaHaloScale : nil)
+        let texture = hdrComparison.usesApple ? glow : chromosphereTexture
+        guard let shell = chromosphereMeshEntity ?? headStorage.chromosphereHaloEntity else { return }
+        shell.isEnabled = visible && texture != nil
+        if let texture, visible {
+            applyChromosphereMaterial(to: shell, texture: texture)
         }
     }
 
-    private func applyChromosphereMaterial(to entity: ModelEntity, texture: TextureResource, visible: Bool) {
+    private func applyChromosphereMaterial(to entity: ModelEntity, texture: TextureResource) {
         var mat = UnlitMaterial(texture: texture)
         mat.blending = .transparent(opacity: 1.0)
-        mat.color.tint = UIColor.white.withAlphaComponent(visible ? 1.0 : 0.0)
         if entity.model != nil {
             entity.model?.materials = [mat]
         }
-        entity.components.set(OpacityComponent(opacity: visible ? 1.0 : 0.0))
+        entity.components.set(OpacityComponent(opacity: 1.0))
     }
 
     // MARK: - Timers & State Changes

@@ -700,6 +700,80 @@ fragment half4 copyFragmentShaderHEVC_EDR_UIKit(
     return half4(half3(finalColor), half(alpha));
 }
 
+// MARK: - Apple Video reactive lighting
+
+// Four short strips in video coordinates, ordered left, right, top, bottom.
+// Each bin averages a narrow band near the bezel. Only the glow is compressed.
+kernel void sampleVideoEdges(
+    texture2d<float> yTex [[texture(0)]],
+    texture2d<float> uvTex [[texture(1)]],
+    texture2d<half, access::read> previous [[texture(2)]],
+    texture2d<half, access::write> edges [[texture(3)]],
+    constant ShaderHDRParams &p [[buffer(0)]],
+    constant float &response [[buffer(1)]],
+    uint2 pos [[thread_position_in_grid]]
+) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float3 sum = 0.0;
+    for (uint j = 0; j < 3; j++) {
+        float inset = 0.015 + 0.03 * float(j);
+        float across = (pos.y & 1u) ? 1.0 - inset : inset;
+        for (uint i = 0; i < 4; i++) {
+            float along = (float(pos.x) + (float(i) + 0.5) * 0.25) / float(edges.get_width());
+            float2 uv = pos.y < 2 ? float2(across, along) : float2(along, across);
+            float3 rgb = saturate(decodeYUV(yTex.sample(s, uv, level(0)).r,
+                                             uvTex.sample(s, uv, level(0)).rg, p));
+            float3 linear = p.isPQ ? pqToNits(rgb) / PQ_REFERENCE_WHITE_NITS : pow(rgb, float3(2.2));
+            float3 light = sdrPrimariesToDisplayP3(linear, p);
+            // Bound individual HDR highlights without changing their hue.
+            sum += light / max(1.0, max(light.r, max(light.g, light.b)));
+        }
+    }
+    half3 color = half3(sum / 12.0);
+    if (response < 1.0) {
+        color = mix(previous.read(pos).rgb, color, half(response));
+    }
+    edges.write(half4(color, 1.0h), pos);
+}
+
+inline half3 edgeWash(texture2d<half> edges, float strip, float along, float radius) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    half3 color = 0.0h;
+    for (int i = -4; i <= 4; i++) {
+        float2 coord = float2(along + float(i) * radius, (strip + 0.5) * 0.25);
+        color += edges.sample(s, coord, level(0)).rgb * half(5 - abs(i));
+    }
+    return color / 25.0h;
+}
+
+// Paint the existing curved shell. The screen itself remains a VideoMaterial.
+kernel void paintVideoGlow(
+    texture2d<half> edges [[texture(0)]],
+    texture2d<half, access::write> glow [[texture(1)]],
+    constant float &scale [[buffer(0)]],
+    uint2 pos [[thread_position_in_grid]]
+) {
+    float2 uv = (float2(pos) + 0.5) / float2(glow.get_width(), glow.get_height());
+    float2 local = (uv - 0.5) * scale;
+    float2 d = abs(local) * 2.0;
+    float edge = max(d.x, d.y);
+    float2 outside = max(d - 1.0, 0.0) / max(scale - 1.0, 0.001);
+    float distance = length(outside);
+    if (edge < 0.87 || distance >= 0.78) {
+        glow.write(half4(0.0h), pos);
+        return;
+    }
+    float radius = 0.018 + distance * 0.065;
+    float2 along = saturate(local + 0.5);
+    half3 vertical = edgeWash(edges, local.x < 0.0 ? 0.0 : 1.0, along.y, radius);
+    half3 horizontal = edgeWash(edges, local.y < 0.0 ? 2.0 : 3.0, along.x, radius);
+    float blendWidth = 0.18 + distance;
+    half3 wash = mix(horizontal, vertical, half(smoothstep(-blendWidth, blendWidth, d.x - d.y)));
+    float fade = 1.0 - smoothstep(0.0, 0.78, distance);
+    half alpha = half(fade * fade * smoothstep(0.87, 0.99, edge));
+    glow.write(half4(wash * (alpha * 1.65h), alpha), pos);
+}
+
 // MARK: - ChromaHalo Edge Bloom (multi-pass: rim → separable blur → temporal)
 //
 // Pass 1 — rim: 7×7 gather on mip 0, premultiplied RGBA (no temporal).

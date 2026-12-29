@@ -31,6 +31,8 @@ final class HDRVideoRoute {
     struct Selection {
         var video: HDRVideoOutput?
         var chart: CVPixelBuffer?
+        var glow: AppleVideoGlow?
+        var glowScale: Float = 1.55
     }
 
     private let lock = NSLock()
@@ -183,10 +185,27 @@ final class HDRComparison: ObservableObject {
             selection.video = video
         } else {
             selection.video = nil
+            selection.glow = nil
             material = nil
         }
         route.select(selection)
         usesApple = enabled
+    }
+
+    /// Keep the same texture while the user changes reach. Disabling lighting
+    /// or switching renderers detaches the worker from future video frames.
+    func configureGlow(scale: Float?) -> TextureResource? {
+        guard let scale, usesApple, !showsChart else {
+            if selection.glow != nil {
+                selection.glow = nil
+                route.select(selection)
+            }
+            return nil
+        }
+        if selection.glow == nil { selection.glow = AppleVideoGlow() }
+        selection.glowScale = scale
+        route.select(selection)
+        return selection.glow?.texture
     }
 
     func setChart(_ enabled: Bool) {
