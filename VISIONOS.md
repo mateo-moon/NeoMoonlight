@@ -12,7 +12,7 @@ The device build uses the arm64 [SDL2](https://github.com/RikuKunMS2/moonlight-i
 
 ## Check the changes on a Mac
 
-Run these commands from the repository root with Xcode selected. The tests cover color tags on AV1 streams and decoded frames, Y′CbCr conversion, simulated host responses, and video packet delivery with and without packet loss. On a Mac with Metal access, the shader test checks eight reference colors and 32 samples of white, yellow and warm highlights. It checks that bright levels stay distinct, RGB ratios are preserved and colors below reference white stay unchanged. The test reports a skip when Metal is unavailable. The build targets a generic device and skips signing.
+Run these commands from the repository root with Xcode selected. The tests cover color tags on AV1 streams and decoded frames, Y′CbCr conversion, simulated host responses, and video packet delivery with and without packet loss. On a Mac with Metal access, the shader test renders eight HDR10 samples through the curved screen's Reference HDR pipeline and compares the output with linear Display P3 values. The test reports a skip when Metal is unavailable. The build targets a generic device and skips signing.
 
 ```sh
 Tests/run.sh
@@ -26,7 +26,6 @@ Both Debug and Release recover missing video packets using forward error correct
 ## Check the changes on the headset
 
 * **Curved HDR.** Start a standard 2D HDR stream. For a fresh install the curved view defaults to **HDR → Accuracy → Reference HDR**. Previously saved choices take priority. Compare a neutral ramp, skin tones and saturated highlights against Moonlight XrOS with the same host display, codec and scene. Reference mode decodes PQ to linear Display P3 with 203 nits at reference white. It skips Neo's extra grading and RealityKit's post-process tone map for this screen. Turn Reference HDR off to use the original panel and filters.
-* **Protect Highlights.** In curved 2D Reference HDR, toggle **HDR → Accuracy → Protect Highlights** while looking at a bright light with visible detail. The default is on. When a channel exceeds reference white, the shader scales all three channels together to fit the 2× EDR target. Turn it off to compare the original linear output. The setting is saved separately from the grading presets. For bright interface text, adjust the game's HUD brightness if available.
 * **Discovery.** Pair with one PC and relaunch with that PC offline. Bring the PC online and let discovery run. Adding the same PC by address should leave one card. Different server IDs with the same name must stay separate. If the ID at a saved address changes, verify the PC before making any change to the saved entry.
 * **Pairing.** Reconnect after sleeping the headset and restarting the server with its pairing data intact. A timeout or failed certificate check should preserve the saved pairing. Select the computer to see the connection error and use **Refresh Status** after connectivity returns. A changed certificate or rejected client requires checking the host. A verified unpaired response can still start a new pairing.
 

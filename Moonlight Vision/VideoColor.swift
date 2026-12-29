@@ -88,7 +88,6 @@ struct HDRParams {
     /// Matches FullHDRParams.hdrGradeFlags in Shaders.metal.
     static let reference: UInt32 = 1
     static let linearEDR: UInt32 = 2
-    static let protectHighlights: UInt32 = 4
     var hdrGradeFlags: UInt32 = 0
 }
 

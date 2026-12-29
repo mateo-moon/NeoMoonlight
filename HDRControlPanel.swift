@@ -16,7 +16,6 @@ struct HDRControlPanel: View {
     var attachmentLayoutScale: CGFloat = 0.6
     /// When `true` and Reference HDR is on: grading sliders keep full layout but lose orange accent and do not accept drags (flat and curved pass this).
     var dimInactiveGradingControlsWhenReferenceHDR: Bool = false
-    var supportsHighlightProtection: Bool = false
     /// Curved stream uses this to pause screen gestures while the preset rename field is focused.
     var onRenamingActiveChanged: ((Bool) -> Void)? = nil
 
@@ -97,19 +96,6 @@ struct HDRControlPanel: View {
                 }
                 .tint(brandOrange)
                 .foregroundStyle(.white)
-
-                if supportsHighlightProtection && settings.referenceHDR {
-                    Toggle(isOn: $settings.protectHighlights) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Protect Highlights")
-                                .font(.system(size: 15, weight: .medium))
-                            Text("Keep detail in bright lights without dimming midtones.")
-                                .font(.system(size: 11))
-                        }
-                    }
-                    .tint(brandOrange)
-                    .foregroundStyle(.white)
-                }
             }
 
             dividerLine
@@ -192,7 +178,6 @@ struct HDRControlPanel: View {
         .onChange(of: settings.saturation)  { _, _ in notifyPanelValueChanged() }
         .onChange(of: settings.pqExposure)  { _, _ in notifyPanelValueChanged() }
         .onChange(of: settings.referenceHDR) { _, _ in notifyPanelValueChanged() }
-        .onChange(of: settings.protectHighlights) { _, _ in notifyPanelValueChanged() }
         .onChange(of: settings.activePresetSlot) { _, _ in notifyPanelValueChanged() }
         .onChange(of: renamingSlot) { _, newSlot in
             onRenamingActiveChanged?(newSlot != nil)
