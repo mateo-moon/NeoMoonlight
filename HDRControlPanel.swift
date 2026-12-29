@@ -6,7 +6,6 @@
 //
 
 import SwiftUI
-import RealityKit
 
 struct HDRControlPanel: View {
     @ObservedObject var settings: HDRSettings
@@ -45,7 +44,7 @@ struct HDRControlPanel: View {
                     Text(comparing ? "Reference HDR" : "Enhanced HDR")
                         .font(.system(size: 24, weight: .bold))
                         .foregroundColor(.white)
-                    Text(comparing ? "Compare renderers for this stream" : "Fine-tune color and exposure")
+                    Text(comparing ? "Your renderer choice is saved for curved 2D HDR" : "Fine-tune color and exposure")
                         .font(.system(size: 13))
                         .foregroundColor(.white)
                 }
@@ -430,62 +429,12 @@ struct HDRSlider: View {
         .padding()
 }
 
-/// A session-only A/B switch. One VideoMaterial owns one renderer for as long
-/// as Apple Video is selected, including when the curved mesh is rebuilt.
-@MainActor
-final class HDRComparison: ObservableObject {
-    let route = HDRVideoRoute()
-    private var selection = HDRVideoRoute.Selection()
-    private(set) var material: VideoMaterial?
-    @Published private(set) var usesApple = false
-    @Published private(set) var showsChart = false
-    @Published private(set) var message: String?
-
-    func setApple(_ enabled: Bool) {
-        guard enabled != usesApple else { return }
-        message = nil
-        if enabled {
-            let video = HDRVideoOutput { [weak self] failed in
-                DispatchQueue.main.async {
-                    guard let self, self.selection.video === failed else { return }
-                    self.setApple(false)
-                    self.message = "Apple Video stalled. Neo resumed automatically."
-                }
-            }
-            material = VideoMaterial(videoRenderer: video.renderer)
-            selection.video = video
-        } else {
-            selection.video = nil
-            material = nil
-        }
-        route.select(selection)
-        usesApple = enabled
-    }
-
-    func setChart(_ enabled: Bool) {
-        guard enabled != showsChart else { return }
-        selection.chart = enabled ? HDRTestChart.make() : nil
-        if enabled && selection.chart == nil {
-            message = "Couldn’t create the HDR test chart."
-            return
-        }
-        route.select(selection)
-        showsChart = enabled
-    }
-
-    func reset() {
-        setChart(false)
-        setApple(false)
-        message = nil
-    }
-}
-
 private struct HDRComparisonControls: View {
     @ObservedObject var comparison: HDRComparison
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Picker("HDR renderer", selection: Binding(get: { comparison.usesApple }, set: comparison.setApple)) {
+            Picker("HDR renderer", selection: Binding(get: { comparison.usesApple }, set: comparison.chooseApple)) {
                 Text("Neo").tag(false)
                 Text("Apple Video").tag(true)
             }

@@ -137,7 +137,7 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
     private var chromaHaloScratchB: MTLTexture?
     private var prevChromaHaloTexture: MTLTexture?
 
-    private var firstFrameEmitted = false
+    private var loggedMetalFormat = false
 
     private var lastPresentTime: CFAbsoluteTime = 0
     private var lastStallRecoveryTime: CFAbsoluteTime = 0
@@ -288,7 +288,8 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
             }
         }
 
-        if !firstFrameEmitted {
+        if !loggedMetalFormat {
+            loggedMetalFormat = true
             let fmtStr = CVMetalHelpers.coreVideoPixelFormatToStr[pf] ?? "\(pf)"
             let tfDesc: String = {
                 guard let fd = formatDesc,
@@ -634,13 +635,6 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
             }
         }
 
-        if !firstFrameEmitted {
-            firstFrameEmitted = true
-            DispatchQueue.main.async {
-                self.callbacks.videoContentShown()
-                print("DrawableVideoDecoder: First frame presented (PQ=\(isPQ), primaries=\(primariesType), matrix=\(matrixType), edrHeadroom=\(edrHeadroom))")
-            }
-        }
     }
 
     // MARK: - Pixel Format Helpers
@@ -800,9 +794,15 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
     }
 
     private func noteFramePresented() {
-        presentTimeLock.lock()
-        lastPresentTime = CFAbsoluteTimeGetCurrent()
-        presentTimeLock.unlock()
+        // Both Apple Video and Metal arm the watchdog on their first frame.
+        let isFirst = presentTimeLock.withLock {
+            let first = lastPresentTime == 0
+            lastPresentTime = CFAbsoluteTimeGetCurrent()
+            return first
+        }
+        if isFirst {
+            DispatchQueue.main.async { self.callbacks.videoContentShown() }
+        }
     }
 
     private func startStallWatchdog() {
@@ -813,8 +813,6 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         timer.schedule(deadline: .now() + 0.5, repeating: 0.25)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            guard self.firstFrameEmitted else { return }
-
             self.presentTimeLock.lock()
             let lastPresent = self.lastPresentTime
             let lastRecovery = self.lastStallRecoveryTime
@@ -848,7 +846,6 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
     /// Start the rendering loop (via CADisplayLink)
     func start() {
         print("DrawableVideoDecoder: start() display link")
-        noteFramePresented()
         startStallWatchdog()
         displayLink = CADisplayLink(target: self, selector: #selector(displayLinkCallback(_:)))
         if #available(iOS 15.0, tvOS 15.0, *) {

@@ -73,6 +73,45 @@ enum HDRComparisonTests {
         let restored = route.receive(signal)
         precondition(restored.video == nil && restored.chart == nil && route.liveSignal == signal)
         print("PASS Tagged P010 chart, all 16 PQ steps, Apple Video material and return to Neo")
+        checkRendererPreference(signal)
+    }
+
+    @MainActor private static func checkRendererPreference(_ signal: HDRStreamSignal) {
+        let suite = "HDRComparisonTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let first = HDRComparison(defaults: defaults)
+        first.restoreRenderer(forReferenceHDR2D: false)
+        precondition(first.material == nil && first.route.receive(signal).video == nil)
+        first.restoreRenderer(forReferenceHDR2D: true)
+        let initialVideo = first.route.receive(signal).video!
+        precondition(first.usesApple && first.material?.videoRenderer === initialVideo.renderer)
+        first.setChart(true)
+        first.restoreRenderer(forReferenceHDR2D: true)
+        let reconnected = first.route.receive(signal)
+        precondition(!first.showsChart && reconnected.chart == nil)
+        precondition(reconnected.video != nil && reconnected.video !== initialVideo)
+        first.handleFailure(initialVideo)
+        precondition(first.usesApple && first.message == nil)
+        first.chooseApple(false)
+        first.reset()
+
+        let next = HDRComparison(defaults: defaults)
+        next.restoreRenderer(forReferenceHDR2D: true)
+        precondition(!next.usesApple && next.route.receive(signal).video == nil)
+        next.chooseApple(true)
+        next.restoreRenderer(forReferenceHDR2D: false)
+        precondition(!next.usesApple && next.material == nil)
+        next.restoreRenderer(forReferenceHDR2D: true)
+        next.handleFailure(next.route.receive(signal).video!)
+        precondition(!next.usesApple && next.message != nil && next.route.receive(signal).video == nil)
+        next.reset()
+
+        let afterFallback = HDRComparison(defaults: defaults)
+        afterFallback.restoreRenderer(forReferenceHDR2D: true)
+        precondition(afterFallback.usesApple && afterFallback.message == nil && !afterFallback.showsChart)
+        print("PASS Apple default, saved choices, mode changes, live reconnect and temporary fallback")
     }
 
     private static func checkChart(_ chart: CVPixelBuffer) {

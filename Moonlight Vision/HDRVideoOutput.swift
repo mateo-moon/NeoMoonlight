@@ -1,7 +1,9 @@
 import AVFoundation
+import Combine
 import CoreMedia
 import CoreVideo
 import Foundation
+import RealityKit
 
 /// Repeating an HDR mode notification must not clear the current mastering
 /// metadata. Only a change (including removal) requires a fresh keyframe.
@@ -131,5 +133,75 @@ final class HDRVideoOutput {
         failed = true
         fallback(self)
         return false
+    }
+}
+
+/// Only an explicit picker change persists. A stalled renderer, a mode change
+/// or the end of a stream must leave the preferred renderer intact.
+@MainActor
+final class HDRComparison: ObservableObject {
+    private static let preferenceKey = "curved.referenceHDR.useAppleVideo"
+    private let defaults: UserDefaults
+    let route = HDRVideoRoute()
+    private var selection = HDRVideoRoute.Selection()
+    private(set) var material: VideoMaterial?
+    @Published private(set) var usesApple = false
+    @Published private(set) var showsChart = false
+    @Published private(set) var message: String?
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    /// Begin with live frames and a fresh renderer even on an in-place reconnect.
+    func restoreRenderer(forReferenceHDR2D enabled: Bool) {
+        reset()
+        guard enabled else { return }
+        setApple(defaults.object(forKey: Self.preferenceKey) as? Bool ?? true)
+    }
+
+    func chooseApple(_ enabled: Bool) {
+        defaults.set(enabled, forKey: Self.preferenceKey)
+        setApple(enabled)
+    }
+
+    func handleFailure(_ failed: HDRVideoOutput) {
+        // A delayed callback from the previous stream must not switch off its replacement.
+        guard selection.video === failed else { return }
+        setApple(false)
+        message = "Apple Video stalled. Switched to Neo for this stream."
+    }
+
+    private func setApple(_ enabled: Bool) {
+        message = nil
+        guard enabled != usesApple else { return }
+        if enabled {
+            let video = HDRVideoOutput { [weak self] failed in
+                DispatchQueue.main.async { self?.handleFailure(failed) }
+            }
+            material = VideoMaterial(videoRenderer: video.renderer)
+            selection.video = video
+        } else {
+            selection.video = nil
+            material = nil
+        }
+        route.select(selection)
+        usesApple = enabled
+    }
+
+    func setChart(_ enabled: Bool) {
+        guard enabled != showsChart else { return }
+        selection.chart = enabled ? HDRTestChart.make() : nil
+        if enabled && selection.chart == nil {
+            message = "Couldn’t create the HDR test chart."
+            return
+        }
+        route.select(selection)
+        showsChart = enabled
+    }
+
+    func reset() {
+        setChart(false)
+        setApple(false)
     }
 }

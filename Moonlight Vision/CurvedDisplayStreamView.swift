@@ -1418,9 +1418,7 @@ struct _CurvedDisplayStreamView: View {
                 handleActiveStreaming(oldValue: oldValue, newValue: newValue)
             }
             .onChange(of: videoMode) { _, _ in
-                if videoMode != .standard2D { hdrComparison.reset() }
-                updateHDRParamsFromPanel()
-                updateScreenMaterial()
+                refreshHDRMode()
             }
         
         let interactivityChangesApplied = dimChangesApplied
@@ -1492,9 +1490,7 @@ struct _CurvedDisplayStreamView: View {
             .onChange(of: hdrPanelSettings.saturation)  { _, _ in updateHDRParamsFromPanel() }
             .onChange(of: hdrPanelSettings.pqExposure)  { _, _ in updateHDRParamsFromPanel() }
             .onChange(of: hdrPanelSettings.referenceHDR) { _, _ in
-                if !hdrPanelSettings.referenceHDR { hdrComparison.reset() }
-                updateHDRParamsFromPanel()
-                updateScreenMaterial()
+                refreshHDRMode()
             }
             .onChange(of: hdrComparison.usesApple) { _, _ in
                 updateScreenMaterial()
@@ -4860,7 +4856,9 @@ struct _CurvedDisplayStreamView: View {
         guard viewModel.streamSettings.uikitPreset == 0 else { return }
 
         let label: String
-        if hdrPanelSettings.referenceHDR {
+        if uses2DReferenceHDR {
+            label = hdrComparison.usesApple ? "Reference HDR · Apple Video" : "Reference HDR · Neo"
+        } else if hdrPanelSettings.referenceHDR {
             label = "HDR: Reference"
         } else {
             label = "HDR: \(hdrPanelSettings.displayName(for: hdrPanelSettings.activePresetSlot))"
@@ -4883,6 +4881,20 @@ struct _CurvedDisplayStreamView: View {
     /// ensuring the first frame matches UserDefaults even if lifecycle ordering was off.
     private func syncHDRSettingsForStreamStart() {
         applyCurvedUIKitPreset(viewModel.streamSettings.uikitPreset)
+        restoreHDRRenderer()
+    }
+
+    private func refreshHDRMode() {
+        updateHDRParamsFromPanel()
+        restoreHDRRenderer()
+    }
+
+    private func restoreHDRRenderer() {
+        guard !hasPerformedTeardown else { return }
+        hdrComparison.restoreRenderer(forReferenceHDR2D: uses2DReferenceHDR)
+        // A reconnect may replace one Apple material with another without
+        // changing usesApple, so bind it before starting the decoder.
+        updateScreenMaterial()
     }
 
     private func applyCurvedUIKitPreset(_ preset: Int32) {
@@ -5017,8 +5029,12 @@ struct _CurvedDisplayStreamView: View {
         return videoMode == .standard2D ? HDRParams.reference | HDRParams.linearEDR : HDRParams.reference
     }
 
+    private var uses2DReferenceHDR: Bool {
+        curvedHDRGradeFlags & HDRParams.linearEDR != 0
+    }
+
     private func videoMaterial() -> any RealityKit.Material {
-        guard curvedHDRGradeFlags & HDRParams.linearEDR != 0 else {
+        guard uses2DReferenceHDR else {
             return UnlitMaterial(texture: texture)
         }
         if let material = hdrComparison.material { return material }
