@@ -4,41 +4,39 @@ import Foundation
 import RealityKit
 import VideoToolbox
 
-/// Each connection has one consumer of the native decode queue. A missed
-/// display tick must never build up a second queue of polling operations.
-final class VideoFramePump {
+/// The main display link is the only consumer of the native decode queue.
+/// The state lock protects running, while the poll lock excludes native teardown.
+final class VideoFramePump: @unchecked Sendable {
+    // Keep the watchdog and HDR refresh requests independent of UI activity.
     let queue = DispatchQueue(label: "com.neomoonlight.video-input", qos: .userInteractive)
-    private let lock = NSLock()
+    private let stateLock = NSLock()
+    private let pollLock = NSLock()
     private var running = true
-    private var scheduled = false
 
-    var active: Bool { lock.withLock { running } }
+    var active: Bool { stateLock.withLock { running } }
 
-    func tick(_ work: @escaping () -> Void) {
-        lock.withLock {
-            guard running, !scheduled else { return }
-            scheduled = true
-            queue.async { [self] in
-                defer { lock.withLock { scheduled = false } }
-                if active { work() }
-            }
+    /// Submit inline until the queue is empty, including frames that arrive
+    /// during the tick. Smoothest Video can leave one frame for the next tick.
+    @MainActor
+    func tick(pacing: Bool, refreshHz: Double, streamFPS: Int32,
+              pending: () -> Int32, submitNext: () -> Bool) {
+        guard pollLock.try() else { return }
+        defer { pollLock.unlock() }
+        while active && submitNext() {
+            if pacing && refreshHz >= Double(streamFPS) * 0.9 && pending() == 1 { break }
         }
     }
 
-    /// The native stop callback owns the queue until this returns. Never wait
-    /// on the main thread from inside work or teardown.
+    /// DrStop must finish the current poll/submit/complete sequence and drain
+    /// recovery work before the native video queue can be destroyed.
     func stop(_ teardown: () -> Void) {
-        lock.withLock { running = false }
-        queue.sync(execute: teardown)
-    }
-
-    static func shouldHoldFrame(pacing: Bool, refreshHz: Double, streamFPS: Int32, pending: Int32) -> Bool {
-        pacing && refreshHz >= Double(streamFPS) * 0.9 && pending == 1
+        stateLock.withLock { running = false }
+        pollLock.withLock { queue.sync(execute: teardown) }
     }
 }
 
-/// Owned exclusively by the input queue. Always parse a new keyframe's
-/// description, including the HDR metadata, even when reusing the decoder.
+/// Used by the display callback, then closed after the final tick drains.
+/// Always parse the keyframe's HDR metadata, even when reusing the decoder.
 final class VideoDecodeSession {
     private(set) var decoder: VTDecompressionSession?
     private(set) var format: CMVideoFormatDescription?

@@ -77,27 +77,58 @@ import VideoToolbox
         print("PASS startup, stalls, renderer backpressure, cooldown and first output")
     }
 
-    static func testPump() {
-        precondition(VideoFramePump.shouldHoldFrame(pacing: true, refreshHz: 90, streamFPS: 90, pending: 1))
-        precondition(!VideoFramePump.shouldHoldFrame(pacing: true, refreshHz: 60, streamFPS: 90, pending: 1))
-        precondition(!VideoFramePump.shouldHoldFrame(pacing: false, refreshHz: 90, streamFPS: 90, pending: 1))
-        precondition(!VideoFramePump.shouldHoldFrame(pacing: true, refreshHz: 90, streamFPS: 90, pending: 2))
+    @MainActor static func testPump() {
         let pump = VideoFramePump()
-        let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
-        let drained = DispatchSemaphore(value: 0)
-        pump.tick {
-            precondition(!Thread.isMainThread)
-            started.signal()
-            precondition(resume.wait(timeout: .now() + 2) == .success)
-            drained.signal()
+        for (pacing, refresh, expected) in [(true, 90.0, [1, 2]), (true, 81.0, [1, 2]),
+                                            (true, 80.0, [1, 2, 3]), (false, 90.0, [1, 2, 3])] {
+            var frames = [1, 2]
+            var submitted: [Int] = []
+            func displayTick() {
+                pump.tick(pacing: pacing, refreshHz: refresh, streamFPS: 90,
+                          pending: { Int32(frames.count) }) {
+                    precondition(Thread.isMainThread)
+                    guard !frames.isEmpty else { return false }
+                    submitted.append(frames.removeFirst())
+                    if submitted.count == 1 { frames.append(3) } // Arrived during submission.
+                    return true
+                }
+            }
+            displayTick()
+            precondition(submitted == expected)
+            displayTick()
+            precondition(submitted == [1, 2, 3])
         }
-        precondition(started.wait(timeout: .now() + 2) == .success)
-        for _ in 0..<120 { pump.tick { preconditionFailure("Extra tick retained") } }
-        resume.signal()
-        pump.stop { precondition(drained.wait(timeout: .now()) == .success) }
-        pump.tick { preconditionFailure("Read the native queue after shutdown") }
-        pump.queue.sync {}
-        print("PASS paced and low-latency input, coalescing and stop barrier")
+
+        // A stop from the native worker must let the current submission finish
+        // and prevent the next poll, even if the native queue is never empty.
+        let completed = DispatchSemaphore(value: 0)
+        let stopped = DispatchSemaphore(value: 0)
+        let recovery = DispatchSemaphore(value: 0)
+        pump.queue.async { recovery.signal() }
+        var submissions = 0
+        pump.tick(pacing: false, refreshHz: 90, streamFPS: 90, pending: { 2 }) {
+            submissions += 1
+            precondition(submissions == 1)
+            DispatchQueue.global().async {
+                pump.stop {
+                    precondition(completed.wait(timeout: .now()) == .success)
+                    precondition(recovery.wait(timeout: .now()) == .success)
+                }
+                stopped.signal()
+            }
+            let deadline = ProcessInfo.processInfo.systemUptime + 2
+            while pump.active && ProcessInfo.processInfo.systemUptime < deadline {
+                Thread.sleep(forTimeInterval: 0.001)
+            }
+            precondition(!pump.active)
+            completed.signal()
+            return true
+        }
+        precondition(stopped.wait(timeout: .now() + 2) == .success)
+        pump.tick(pacing: false, refreshHz: 90, streamFPS: 90, pending: { 0 }) {
+            preconditionFailure("Read the native queue after shutdown")
+        }
+        print("PASS inline main-thread submission, pacing, new arrivals and safe stop")
     }
 
     static func testMetrics() {

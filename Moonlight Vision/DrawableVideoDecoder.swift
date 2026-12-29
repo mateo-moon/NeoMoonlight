@@ -880,7 +880,7 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
             let fps = Float(self.frameRate)
             link.preferredFrameRateRange = CAFrameRateRange(minimum: fps, maximum: fps, preferred: fps)
             self.displayLink = link
-            link.add(to: .main, forMode: .common)
+            link.add(to: .main, forMode: .default)
         }
     }
 
@@ -913,27 +913,19 @@ class DrawableVideoDecoder: NSObject, AnyVideoDecoderRenderer {
         }
     }
 
-    @objc private func displayLinkCallback(_ sender: CADisplayLink) {
-        let duration = sender.targetTimestamp - sender.timestamp
-        let refreshHz = duration > 0 ? 1.0 / duration : 0
-        input.tick { [weak self] in self?.pollVideo(refreshHz: refreshHz) }
+    @MainActor @objc private func displayLinkCallback(_ sender: CADisplayLink) {
+        pollVideo(refreshHz: 1.0 / (sender.targetTimestamp - sender.timestamp))
     }
 
-    private func pollVideo(refreshHz: Double) {
-        var handle: VIDEO_FRAME_HANDLE?
-        var du: PDECODE_UNIT?
-        // Limit this tick to the existing backlog. Never skip a compressed
-        // reference frame or let continuous input starve teardown.
-        let pending = LiGetPendingVideoFrames()
-        guard pending > 0 else { return }
-        for _ in 0..<pending {
-            guard input.active, LiPollNextVideoFrame(&handle, &du),
-                  let handle, let du else { break }
+    @MainActor private func pollVideo(refreshHz: Double) {
+        input.tick(pacing: framePacing, refreshHz: refreshHz, streamFPS: frameRate,
+                   pending: LiGetPendingVideoFrames) {
+            var handle: VIDEO_FRAME_HANDLE?
+            var du: PDECODE_UNIT?
+            guard LiPollNextVideoFrame(&handle, &du), let handle, let du else { return false }
             let result = autoreleasepool { DrSubmitDecodeUnit(du) }
             LiCompleteVideoFrame(handle, result)
-            if framePacing && VideoFramePump.shouldHoldFrame(
-                pacing: framePacing, refreshHz: refreshHz, streamFPS: frameRate,
-                pending: LiGetPendingVideoFrames()) { break }
+            return true
         }
     }
 
