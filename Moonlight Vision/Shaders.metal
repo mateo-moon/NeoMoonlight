@@ -51,7 +51,7 @@ struct FullHDRParams {
     float brightness;   // Additive brightness offset (0.0 = neutral)
     float pqExposure;   // Global exposure trim (1.0 = neutral); applies to both HDR and SDR paths
     int   mode;         // UIKit / preset mode (unchanged)
-    uint  hdrGradeFlags; // bit 0 skips grading, bit 1 passes linear PQ output to the curved 2D screen
+    uint  hdrGradeFlags; // bit 0 skips grading, bit 1 selects curved 2D EDR, bit 2 protects highlights
 };
 
 struct CopyVertexOut {
@@ -351,6 +351,19 @@ vertex CopyVertexOut copyVertexShader(ushort vid [[vertex_id]]) {
     return o;
 }
 
+// The curved Reference HDR material bypasses RealityKit tone mapping. Preserve
+// diffuse white and smoothly fit brighter pixels into the available EDR range.
+// Scale all three channels together so a warm light stays warm at the peak.
+inline float3 protectHDRHighlights(float3 color, float headroom) {
+    float peak = max(color.r, max(color.g, color.b));
+    if (peak <= 1.0) return color;
+
+    float aboveWhite = peak - 1.0;
+    float available = max(headroom - 1.0, 0.0);
+    float mappedPeak = 1.0 + available * aboveWhite / (available + aboveWhite);
+    return color * (mappedPeak / peak);
+}
+
 // MARK: - Shared Processing Core
 // All four fragment shaders funnel their decoded RGB into this function.
 // Keeps logic in one place so all renderers are always in sync.
@@ -364,6 +377,7 @@ inline float3 processFrame(
     float3 finalColor;
     const uint kHDRGradeReference = 1u;
     const uint kHDRLinearEDR = 2u;
+    const uint kHDRProtectHighlights = 4u;
     bool referenceHdr = (full.hdrGradeFlags & kHDRGradeReference) != 0u;
 
     if (p.isPQ == 1u) {
@@ -381,9 +395,9 @@ inline float3 processFrame(
             : max(BT709_TO_DISPLAYP3  * edr, float3(0.0));
 
         if (referenceHdr && (full.hdrGradeFlags & kHDRLinearEDR) != 0u) {
-            // Reference white is 203 nits. Preserve the linear EDR ramp and
-            // use the common safety ceiling below, without a second shoulder.
-            finalColor = colorP3;
+            finalColor = (full.hdrGradeFlags & kHDRProtectHighlights) != 0u
+                ? protectHDRHighlights(colorP3, p.edrHeadroom)
+                : colorP3;
         } else if (referenceHdr) {
             // Reference: PQ + gamut + dedicated tone map (no panel sliders). TM tuned slightly
             // punchier than the Enhanced default map + mild chroma recovery (see uchimuraToneMapReference).

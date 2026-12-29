@@ -100,6 +100,11 @@ class HDRSettings: ObservableObject {
         didSet { UserDefaults.standard.set(referenceHDR, forKey: "hdrReferenceMode") }
     }
 
+    /// Only used by the curved 2D Reference HDR material.
+    @Published var protectHighlights: Bool {
+        didSet { UserDefaults.standard.set(protectHighlights, forKey: "hdrCurvedProtectHighlights") }
+    }
+
     /// Display names for slots 1…3 (index 0 = preset 1).
     @Published private(set) var presetDisplayNames: [String]
 
@@ -126,6 +131,7 @@ class HDRSettings: ObservableObject {
         isApplyingPresetLoad = false
 
         referenceHDR = UserDefaults.standard.object(forKey: "hdrReferenceMode") as? Bool ?? defaultReferenceHDR
+        protectHighlights = UserDefaults.standard.object(forKey: "hdrCurvedProtectHighlights") as? Bool ?? true
     }
 
     func save() {

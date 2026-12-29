@@ -1488,6 +1488,7 @@ struct _CurvedDisplayStreamView: View {
             .onChange(of: hdrPanelSettings.contrast)    { _, _ in updateHDRParamsFromPanel() }
             .onChange(of: hdrPanelSettings.saturation)  { _, _ in updateHDRParamsFromPanel() }
             .onChange(of: hdrPanelSettings.pqExposure)  { _, _ in updateHDRParamsFromPanel() }
+            .onChange(of: hdrPanelSettings.protectHighlights) { _, _ in updateHDRParamsFromPanel() }
             .onChange(of: hdrPanelSettings.referenceHDR) { _, _ in
                 updateHDRParamsFromPanel()
                 updateScreenMaterial()
@@ -3113,6 +3114,7 @@ struct _CurvedDisplayStreamView: View {
                 onLiveUpdate: { updateHDRParamsFromPanel() },
                 attachmentLayoutScale: 1.0,
                 dimInactiveGradingControlsWhenReferenceHDR: true,
+                supportsHighlightProtection: videoMode == .standard2D,
                 onRenamingActiveChanged: { hdrPresetRenamingActive = $0 }
             )
             .allowsHitTesting(true)
@@ -5005,7 +5007,9 @@ struct _CurvedDisplayStreamView: View {
     
     private var curvedHDRGradeFlags: UInt32 {
         guard viewModel.streamSettings.enableHdr, hdrPanelSettings.referenceHDR else { return 0 }
-        return videoMode == .standard2D ? HDRParams.reference | HDRParams.linearEDR : HDRParams.reference
+        guard videoMode == .standard2D else { return HDRParams.reference }
+        let flags = HDRParams.reference | HDRParams.linearEDR
+        return hdrPanelSettings.protectHighlights ? flags | HDRParams.protectHighlights : flags
     }
 
     private func videoMaterial() -> UnlitMaterial {
